@@ -35,5 +35,5 @@ ENV PYTHONPATH=/app/backend \
 WORKDIR /app/backend
 EXPOSE 8000
 
-# Run FastAPI via uvicorn binding to Render's injected PORT
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Apply idempotent Alembic schema migrations before replacing PID 1 with uvicorn for clean SIGTERM handling
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

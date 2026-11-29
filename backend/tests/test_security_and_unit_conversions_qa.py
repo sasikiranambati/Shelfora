@@ -583,3 +583,214 @@ def test_postgresql_sqlalchemy_engine_uses_installed_psycopg_driver():
         assert pg_engine.dialect.driver == "psycopg"
     finally:
         pg_engine.dispose()
+
+
+def test_production_alembic_upgrade_head_creates_all_tables_and_is_idempotent(tmp_path):
+    from datetime import datetime, timezone
+    from sqlalchemy import inspect as sa_inspect
+    from core.migrations import run_alembic_upgrade_head
+    from db.models.user import User
+
+    # Include URL-encoded '%21' in the DB path to verify ConfigParser '%' interpolation safety.
+    db_path = tmp_path / "prod%21_schema.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+
+    run_alembic_upgrade_head(db_url)
+
+    check_engine = create_engine(db_url)
+    try:
+        tables = set(sa_inspect(check_engine).get_table_names())
+        assert "users" in tables
+        assert "alembic_version" in tables
+        assert set(Base.metadata.tables.keys()).issubset(tables)
+
+        Session = sessionmaker(autocommit=False, autoflush=False, bind=check_engine)
+        with Session() as session:
+            session.add(
+                User(
+                    email="persist@example.com",
+                    hashed_password="hashed-password",
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            session.commit()
+
+        # Re-running migrations must be safe and preserve existing records.
+        run_alembic_upgrade_head(db_url)
+
+        with Session() as session:
+            persisted = session.query(User).filter_by(email="persist@example.com").one()
+            assert persisted.email == "persist@example.com"
+    finally:
+        check_engine.dispose()
+
+
+def test_production_lifespan_initializes_schema_and_allows_register(tmp_path, monkeypatch):
+    import logging
+    from datetime import datetime, timezone
+    from sqlalchemy import event, inspect as sa_inspect
+    from main import create_app
+
+    uvicorn_logger = logging.getLogger("uvicorn.error")
+    uvicorn_logger.disabled = False
+
+    db_path = tmp_path / "lifespan_prod.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="P" * 48,
+        DATABASE_URL=db_url,
+        AUTO_INIT_DB=False,
+        _env_file=None,
+    )
+    monkeypatch.setattr("main.is_test_mode", lambda: False)
+
+    prod_app = create_app(prod_settings)
+    prod_engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    # Initial migration 0bdf0ba4cc18 uses PostgreSQL server_default=now(); emulate now() in SQLite for test INSERTs.
+    event.listen(
+        prod_engine,
+        "connect",
+        lambda dbapi_conn, _: dbapi_conn.create_function(
+            "now", 0, lambda: datetime.now(timezone.utc).isoformat(sep=" ")
+        ),
+    )
+    ProdSession = sessionmaker(autocommit=False, autoflush=False, bind=prod_engine)
+
+    def _override_prod_db():
+        db = ProdSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    prod_app.dependency_overrides[get_db] = _override_prod_db
+    try:
+        with TestClient(prod_app) as prod_client:
+            assert uvicorn_logger.disabled is False
+            tables = set(sa_inspect(prod_engine).get_table_names())
+            assert "users" in tables
+
+            resp = prod_client.post(
+                "/api/v1/auth/register",
+                json={"email": "owner_prod@example.com", "password": "Password123!"},
+            )
+            assert resp.status_code == 201, resp.text
+            assert resp.json()["email"] == "owner_prod@example.com"
+    finally:
+        prod_app.dependency_overrides.clear()
+        prod_engine.dispose()
+
+
+def test_production_lifespan_fails_loudly_on_migration_error(monkeypatch):
+    from main import create_app
+
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="P" * 48,
+        DATABASE_URL="postgresql://shelfora:StrongPass!42@localhost/shelfora",
+        AUTO_INIT_DB=False,
+        _env_file=None,
+    )
+    monkeypatch.setattr("main.is_test_mode", lambda: False)
+
+    def _boom(database_url=None):
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr("main.run_alembic_upgrade_head", _boom)
+
+    prod_app = create_app(prod_settings)
+    with pytest.raises(RuntimeError, match="migration failed"):
+        with TestClient(prod_app):
+            pass
+
+
+def test_development_lifespan_skips_production_auto_migrate(monkeypatch):
+    from main import create_app
+
+    dev_settings = Settings(
+        ENVIRONMENT="development",
+        AUTO_INIT_DB=False,
+        _env_file=None,
+    )
+    calls = []
+    monkeypatch.setattr("main.is_test_mode", lambda: False)
+    monkeypatch.setattr("main.run_alembic_upgrade_head", lambda url=None: calls.append(("migrate", url)))
+    monkeypatch.setattr("main.init_db_schema", lambda: calls.append(("init_db", None)))
+
+    with TestClient(create_app(dev_settings)) as dev_client:
+        assert dev_client.get("/api/v1/health").status_code == 200
+
+    assert calls == []
+
+
+def test_alembic_env_acquires_and_releases_postgres_advisory_lock(monkeypatch):
+    from alembic import context
+    from core.migrations import run_alembic_upgrade_head
+
+    events = []
+
+    class _FakeConn:
+        def __init__(self, role):
+            self.role = role
+
+        def __enter__(self):
+            events.append(("enter", self.role))
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(("exit", self.role))
+            return False
+
+        def execution_options(self, **kwargs):
+            events.append(("options", kwargs.get("isolation_level")))
+            return self
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "pg_advisory_lock" in sql:
+                events.append(("lock", params["lock_id"]))
+            elif "pg_advisory_unlock" in sql:
+                events.append(("unlock", params["lock_id"]))
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeEngine:
+        dialect = _FakeDialect()
+        _count = 0
+
+        def connect(self):
+            self._count += 1
+            return _FakeConn("lock" if self._count == 1 else "mig")
+
+    class _DummyTxn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("sqlalchemy.create_engine", lambda *a, **kw: _FakeEngine())
+    monkeypatch.setattr(context, "configure", lambda **kw: None)
+    monkeypatch.setattr(context, "begin_transaction", lambda: _DummyTxn())
+
+    # 1. Success path locks before running migrations and unlocks after
+    monkeypatch.setattr(context, "run_migrations", lambda: events.append(("migrate", None)))
+    run_alembic_upgrade_head("postgresql://user:p%21w@localhost/db")
+    assert events.index(("lock", 839204712)) < events.index(("migrate", None)) < events.index(("unlock", 839204712))
+
+    # 2. Failure path still releases advisory lock and propagates the exception
+    events.clear()
+
+    def _fail():
+        events.append(("migrate_fail", None))
+        raise RuntimeError("ddl failure")
+
+    monkeypatch.setattr(context, "run_migrations", _fail)
+    with pytest.raises(RuntimeError, match="ddl failure"):
+        run_alembic_upgrade_head("postgresql://user:p%21w@localhost/db")
+    assert ("lock", 839204712) in events
+    assert ("unlock", 839204712) in events
+    assert events.index(("migrate_fail", None)) < events.index(("unlock", 839204712))

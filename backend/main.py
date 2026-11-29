@@ -11,6 +11,8 @@ from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from core.config import Settings, settings
+from core.db_safety import is_test_mode
+from core.migrations import run_alembic_upgrade_head
 from api.main import api_router
 from db.session import Base, engine
 import db.models  # noqa
@@ -100,7 +102,11 @@ def init_db_schema(bind=None):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if settings.AUTO_INIT_DB:
+    cfg = getattr(app.state, "settings", None) or settings
+    if cfg.is_production and not is_test_mode():
+        logger.info("Production startup: ensuring database schema is at Alembic head.")
+        run_alembic_upgrade_head(cfg.SQLALCHEMY_DATABASE_URI)
+    elif cfg.AUTO_INIT_DB:
         logger.info("Controlled startup: initializing database schema via AUTO_INIT_DB=True")
         init_db_schema()
     yield
@@ -117,6 +123,7 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
         redoc_url=None if is_prod else "/redoc",
         lifespan=lifespan,
     )
+    application.state.settings = cfg
 
     # Set CORS enabled origins (explicit allowlist only in production)
     origins = [
