@@ -82,7 +82,7 @@ class DocumentPrepConfig:
         os.environ.get("DOC_PREP_ARCHIVE_DIR", str(BACKEND_DIR / "storage" / "invoice_documents"))
     )
     session_ttl_seconds: int = _env_int("DOC_PREP_SESSION_TTL_SECONDS", 6 * 3600)
-    max_sessions_per_user: int = 8
+    max_sessions_per_user: int = _env_int("DOC_PREP_MAX_SESSIONS_PER_USER", 25)
     max_concurrent_jobs: int = _env_int("DOC_PREP_MAX_CONCURRENT_JOBS", 2)
 
 

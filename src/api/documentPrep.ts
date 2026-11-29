@@ -125,10 +125,20 @@ export const documentPrepApi = {
   getSession: (sessionId: string) => apiClient.get<PrepSession>(`${BASE}/sessions/${sessionId}`),
   deleteSession: (sessionId: string) => apiClient.delete<void>(`${BASE}/sessions/${sessionId}`),
 
-  addPage: (sessionId: string, file: Blob, filename: string, options: UploadOptions = {}) => {
+  addPage: (
+    sessionId: string,
+    file: Blob,
+    filename: string,
+    options: UploadOptions & { uploadId?: string } = {},
+  ) => {
     const form = new FormData();
     form.append('file', file, filename);
-    return uploadWithProgress<PreparedPage>(`${BASE}/sessions/${sessionId}/pages`, form, options);
+    const { uploadId, headers, ...uploadOptions } = options;
+    const mergedHeaders = uploadId ? { ...headers, 'X-Upload-Id': uploadId } : headers;
+    return uploadWithProgress<PreparedPage>(`${BASE}/sessions/${sessionId}/pages`, form, {
+      ...uploadOptions,
+      ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+    });
   },
   reprocessPage: (
     sessionId: string,

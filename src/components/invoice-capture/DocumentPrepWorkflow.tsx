@@ -50,7 +50,10 @@ interface PendingUpload {
   error?: string;
   /** When retaking, the page this photo replaces. */
   replaces?: string;
+  fingerprint?: string;
 }
+
+import { isSessionExpiredError, ScanSessionManager } from './sessionManager';
 
 interface DocumentPrepWorkflowProps {
   onExtracted: (result: PrepExtractResult) => void;
@@ -107,34 +110,29 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
-  const sessionRef = useRef<PrepSession | null>(null);
+  const [manager] = useState(
+    () =>
+      new ScanSessionManager({
+        onSessionChange: (next) => setSession(next),
+        onSelectedPageChange: (pid) => setSelectedId(pid),
+      }),
+  );
   const processingRef = useRef(false);
   const pendingRef = useRef<PendingUpload[]>([]);
-
-  useEffect(() => {
-    sessionRef.current = session;
-  }, [session]);
 
   const pages = session?.pages ?? [];
   const maxPages = session?.limits.max_pages ?? 10;
   const selected = pages.find((p) => p.page_id === selectedId) ?? pages[0] ?? null;
   const activeUploads = pending.filter((p) => p.status !== 'error');
 
-  // Clean up the server-side session if the user leaves without reading the invoice
+  // Create a scanning session automatically when opened, and clean up empty sessions on unmount.
   useEffect(() => {
+    void manager.ensureSession().catch(() => undefined);
     return () => {
-      const s = sessionRef.current;
-      if (s && !s.pages.length) documentPrepApi.deleteSession(s.session_id).catch(() => undefined);
+      const hasActive = pendingRef.current.some((p) => p.status !== 'error');
+      manager.cleanupOnUnmount(hasActive);
     };
-  }, []);
-
-  const ensureSession = useCallback(async (): Promise<PrepSession> => {
-    if (sessionRef.current) return sessionRef.current;
-    const created = await documentPrepApi.createSession();
-    sessionRef.current = created;
-    setSession(created);
-    return created;
-  }, []);
+  }, [manager]);
 
   const updatePending = (tempId: string, patch: Partial<PendingUpload>) =>
     setPending((list) => list.map((p) => (p.tempId === tempId ? { ...p, ...patch } : p)));
@@ -148,27 +146,55 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
         const next = pendingRef.current.find((p) => p.status === 'waiting');
         if (!next) break;
         setPhase('processing');
-        updatePending(next.tempId, { status: 'uploading', progress: 0 });
-        pendingRef.current = pendingRef.current.map((p) => (p.tempId === next.tempId ? { ...p, status: 'uploading' } : p));
-        try {
-          const s = await ensureSession();
-          const page = await documentPrepApi.addPage(s.session_id, next.blob, next.name, {
+        updatePending(next.tempId, { status: 'uploading', progress: 0, error: undefined });
+        pendingRef.current = pendingRef.current.map((p) =>
+          p.tempId === next.tempId ? { ...p, status: 'uploading', error: undefined } : p,
+        );
+
+        const uploadOnce = async (targetSession: PrepSession, replacesPageId?: string) => {
+          const page = await documentPrepApi.addPage(targetSession.session_id, next.blob, next.name, {
+            uploadId: next.tempId,
             onUploadProgress: (pr) => updatePending(next.tempId, { progress: pr.percent }),
             onUploadComplete: () => updatePending(next.tempId, { status: 'processing', progress: null }),
           });
-          let latest = await documentPrepApi.getSession(s.session_id);
-          if (next.replaces) {
-            const oldIndex = latest.pages.findIndex((p) => p.page_id === next.replaces);
+          let latest = await documentPrepApi.getSession(targetSession.session_id);
+          if (replacesPageId) {
+            const oldIndex = latest.pages.findIndex((p) => p.page_id === replacesPageId);
             if (oldIndex >= 0) {
               const ids = latest.pages.map((p) => p.page_id);
               const reordered = moveItem(ids, ids.indexOf(page.page_id), oldIndex);
-              latest = await documentPrepApi.reorder(s.session_id, reordered);
-              latest = await documentPrepApi.deletePage(s.session_id, next.replaces);
+              latest = await documentPrepApi.reorder(targetSession.session_id, reordered);
+              latest = await documentPrepApi.deletePage(targetSession.session_id, replacesPageId);
+              manager.forgetBlob(replacesPageId);
             }
           }
-          sessionRef.current = latest;
-          setSession(latest);
-          setSelectedId(page.page_id);
+          return { page, latest };
+        };
+
+        try {
+          let activeSession = await manager.ensureSession();
+          let replacesId = next.replaces;
+          let result: { page: PreparedPage; latest: PrepSession };
+          try {
+            result = await uploadOnce(activeSession, replacesId);
+          } catch (uploadErr) {
+            if (!isSessionExpiredError(uploadErr)) throw uploadErr;
+            updatePending(next.tempId, { status: 'uploading', progress: 0 });
+            const recovered = await manager.recoverSession(selectedId);
+            activeSession = recovered.session;
+            if (replacesId) {
+              replacesId = recovered.pageIdMap.get(replacesId) ?? replacesId;
+            }
+            result = await uploadOnce(activeSession, replacesId);
+          }
+
+          manager.retainBlob(result.page.page_id, {
+            blob: next.blob,
+            name: next.name,
+            uploadId: next.tempId,
+          });
+          manager.setSession(result.latest);
+          setSelectedId(result.page.page_id);
           setPending((list) => list.filter((p) => p.tempId !== next.tempId));
           pendingRef.current = pendingRef.current.filter((p) => p.tempId !== next.tempId);
         } catch (err: any) {
@@ -181,19 +207,29 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
       }
     } finally {
       processingRef.current = false;
-      setPhase(sessionRef.current?.pages.length ? 'review' : 'capture');
+      setPhase(manager.session?.pages.length ? 'review' : 'capture');
     }
-  }, [ensureSession]);
+  }, [manager, selectedId]);
 
   const enqueue = useCallback(
-    (items: { blob: Blob; name: string }[], replaces?: string) => {
-      const added: PendingUpload[] = items.map((it) => ({
+    (items: { blob: Blob; name: string; fingerprint?: string }[], replaces?: string) => {
+      const activeFingerprints = new Set(
+        pendingRef.current
+          .filter((p) => p.status !== 'error' && p.fingerprint)
+          .map((p) => p.fingerprint!),
+      );
+      const uniqueItems = replaces
+        ? items
+        : items.filter((it) => !it.fingerprint || !activeFingerprints.has(it.fingerprint));
+      if (!uniqueItems.length) return;
+      const added: PendingUpload[] = uniqueItems.map((it) => ({
         tempId: `tmp-${Date.now()}-${tempCounter++}`,
         name: it.name,
         blob: it.blob,
         status: 'waiting',
         progress: null,
         replaces,
+        fingerprint: it.fingerprint,
       }));
       pendingRef.current = [...pendingRef.current, ...added];
       setPending((list) => [...list, ...added]);
@@ -209,11 +245,11 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
     setError(null);
     const files = Array.from(fileList);
     const problems: string[] = [];
-    const ok: { blob: Blob; name: string }[] = [];
+    const ok: { blob: Blob; name: string; fingerprint: string }[] = [];
     for (const f of files) {
       const problem = validatePhotoFile(f, session?.limits.max_upload_mb ?? 25);
       if (problem) problems.push(problem);
-      else ok.push({ blob: f, name: f.name });
+      else ok.push({ blob: f, name: f.name, fingerprint: `${f.name}:${f.size}:${f.lastModified}` });
     }
     const room = capacityLeft();
     if (ok.length > room) {
@@ -260,40 +296,63 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
     }
   };
 
+  const runWithSessionRecovery = <T,>(
+    fn: (sid: string, pageIdMap?: Map<string, string>) => Promise<T>,
+  ): Promise<T> => manager.runWithRecovery(selectedId, fn);
+
   const replacePage = (updated: PreparedPage) => {
-    setSession((s) => (s ? { ...s, pages: s.pages.map((p) => (p.page_id === updated.page_id ? updated : p)) } : s));
+    const current = manager.session;
+    if (current) {
+      manager.setSession({
+        ...current,
+        pages: current.pages.map((p) => (p.page_id === updated.page_id ? updated : p)),
+      });
+    }
     setImageVersion((v) => v + 1);
   };
 
   const rotate = (page: PreparedPage, change: { rotate_by?: -90 | 90 | 180; rotation?: 0 }) =>
     withBusy('rotate', async () => {
-      replacePage(await documentPrepApi.updatePage(session!.session_id, page.page_id, change));
+      const updated = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.updatePage(sid, map?.get(page.page_id) ?? page.page_id, change),
+      );
+      replacePage(updated);
     });
 
   const selectVariant = (page: PreparedPage, variant: VariantName) =>
     withBusy('variant', async () => {
-      replacePage(await documentPrepApi.updatePage(session!.session_id, page.page_id, { selected_variant: variant }));
+      const updated = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.updatePage(sid, map?.get(page.page_id) ?? page.page_id, { selected_variant: variant }),
+      );
+      replacePage(updated);
     });
 
   const reprocessWithoutAuto = (page: PreparedPage) =>
     withBusy('reprocess', async () => {
-      replacePage(
-        await documentPrepApi.reprocessPage(session!.session_id, page.page_id, {
+      const updated = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.reprocessPage(sid, map?.get(page.page_id) ?? page.page_id, {
           auto_orientation: false,
           perspective: false,
         }),
       );
+      replacePage(updated);
     });
 
   const reprocessAuto = (page: PreparedPage) =>
     withBusy('reprocess', async () => {
-      replacePage(await documentPrepApi.reprocessPage(session!.session_id, page.page_id, {}));
+      const updated = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.reprocessPage(sid, map?.get(page.page_id) ?? page.page_id, {}),
+      );
+      replacePage(updated);
     });
 
   const removePage = (page: PreparedPage) =>
     withBusy('remove', async () => {
-      const latest = await documentPrepApi.deletePage(session!.session_id, page.page_id);
-      setSession(latest);
+      const latest = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.deletePage(sid, map?.get(page.page_id) ?? page.page_id),
+      );
+      manager.forgetBlob(page.page_id);
+      manager.setSession(latest);
       if (selectedId === page.page_id) setSelectedId(latest.pages[0]?.page_id ?? null);
       if (!latest.pages.length) setPhase('capture');
     });
@@ -301,15 +360,24 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
   const movePage = (index: number, delta: number) =>
     withBusy('reorder', async () => {
       const ids = moveItem(pages.map((p) => p.page_id), index, index + delta);
-      setSession((s) => (s ? { ...s, pages: ids.map((id, i) => ({ ...s.pages.find((p) => p.page_id === id)!, index: i })) } : s));
-      setSession(await documentPrepApi.reorder(session!.session_id, ids));
+      const current = manager.session;
+      if (current) {
+        manager.setSession({
+          ...current,
+          pages: ids.map((id, i) => ({ ...current.pages.find((p) => p.page_id === id)!, index: i })),
+        });
+      }
+      const latest = await runWithSessionRecovery((sid, map) =>
+        documentPrepApi.reorder(sid, map ? ids.map((id) => map.get(id) ?? id) : ids),
+      );
+      manager.setSession(latest);
     });
 
   const downloadPdf = (source: DocumentSource) =>
     withBusy('pdf', async () => {
       setPhase('pdf');
       try {
-        const blob = await documentPrepApi.downloadPdf(session!.session_id, source);
+        const blob = await runWithSessionRecovery((sid) => documentPrepApi.downloadPdf(sid, source));
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -329,8 +397,9 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
       try {
         await new Promise((r) => window.setTimeout(r, 0));
         setPhase('ocr');
-        const result = await documentPrepApi.extract(session!.session_id, source);
+        const result = await runWithSessionRecovery((sid) => documentPrepApi.extract(sid, source));
         setPhase('done');
+        manager.clearBlobs();
         onExtracted(result);
       } catch (err) {
         setPhase('review');
@@ -474,7 +543,9 @@ export const DocumentPrepWorkflow: React.FC<DocumentPrepWorkflowProps> = ({ onEx
                         <div className="flex gap-2">
                           <button type="button" className="underline cursor-pointer" onClick={() => {
                             updatePending(u.tempId, { status: 'waiting', error: undefined });
-                            pendingRef.current = pendingRef.current.map((p) => (p.tempId === u.tempId ? { ...p, status: 'waiting' } : p));
+                            pendingRef.current = pendingRef.current.map((p) =>
+                              p.tempId === u.tempId ? { ...p, status: 'waiting', error: undefined } : p,
+                            );
                             void processQueue();
                           }}>Try again</button>
                           <button type="button" className="underline cursor-pointer" onClick={() => {

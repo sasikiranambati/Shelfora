@@ -9,6 +9,7 @@ from .purchase_item import PurchaseItem
 from .notification import Notification, NotificationPreference, DeviceToken
 from .shop_member import ShopMember, ShopRole
 from .pricing_audit_log import PricingAuditLog
+from .document_prep_session import DocumentPrepSession, DocumentPrepPage
 
 __all__ = [
     "User",
@@ -25,4 +26,6 @@ __all__ = [
     "ShopMember",
     "ShopRole",
     "PricingAuditLog",
+    "DocumentPrepSession",
+    "DocumentPrepPage",
 ]

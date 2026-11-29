@@ -275,3 +275,152 @@ def test_assess_endpoint_requires_login_and_a_photo():
     headers = auth("assess2@example.com")
     r = client.post("/api/v1/document-prep/assess", headers=headers, files={"file": ("bill.pdf", b"%PDF-1.4", "application/pdf")})
     assert r.status_code == 415
+
+
+def test_session_persists_across_ephemeral_disk_wipe_and_restart(no_ocr, data, tmp_path, monkeypatch):
+    """Simulates Render container restart / ephemeral storage wipe after session + page 1 upload."""
+    import shutil
+
+    h = auth("restart@example.com")
+    sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+    r1 = add_page(sid, h, data["01_clear_portrait"].pages[0], name="page1.jpg")
+    assert r1.status_code == 201, r1.text
+    p1 = r1.json()
+
+    # Wipe the container's local disk cache and create a fresh SessionStore instance (simulating restart/new worker)
+    storage_dir = tmp_path / "store"
+    shutil.rmtree(storage_dir, ignore_errors=True)
+    cfg = dataclasses.replace(default_config, storage_dir=storage_dir, archive_dir=tmp_path / "archive")
+    monkeypatch.setattr(dp_routes, "store", SessionStore(cfg))
+
+    # Session still exists in DB; page 2 upload, page 1 preview/original, and PDF all recover transparently
+    r2 = add_page(sid, h, data["04_rotated_180"].pages[0], name="page2.jpg")
+    assert r2.status_code == 201, r2.text
+
+    sess = client.get(f"{API}/sessions/{sid}", headers=h)
+    assert sess.status_code == 200 and sess.json()["page_count"] == 2
+
+    img = client.get(f"{API}/sessions/{sid}/pages/{p1['page_id']}/image?variant=corrected&size=thumb", headers=h)
+    assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg"
+
+    orig = client.get(f"{API}/sessions/{sid}/pages/{p1['page_id']}/original", headers=h)
+    assert orig.status_code == 200 and len(orig.content) > 0
+
+    pdf = client.post(f"{API}/sessions/{sid}/pdf", json={"source": "processed"}, headers=h)
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF") and pdf.headers["x-page-count"] == "2"
+
+
+def test_expired_and_missing_session_return_404_and_duplicate_upload_id_is_idempotent(no_ocr, data, tmp_path, monkeypatch):
+    import time as time_mod
+
+    h = auth("expire@example.com")
+    # Missing / malformed session IDs -> 404
+    assert client.post(
+        f"{API}/sessions/{'a' * 32}/pages",
+        files={"file": ("p.jpg", jpeg(data["01_clear_portrait"].pages[0]), "image/jpeg")},
+        headers=h,
+    ).status_code == 404
+    assert client.post(
+        f"{API}/sessions/null/pages",
+        files={"file": ("p.jpg", jpeg(data["01_clear_portrait"].pages[0]), "image/jpeg")},
+        headers=h,
+    ).status_code == 404
+
+    sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+    img_bytes = jpeg(data["01_clear_portrait"].pages[0])
+
+    # Duplicate upload_id retries return the exact same page_id without duplicating pages
+    u1 = client.post(
+        f"{API}/sessions/{sid}/pages?upload_id=retry-key-1",
+        files={"file": ("p1.jpg", img_bytes, "image/jpeg")},
+        headers=h,
+    )
+    u2 = client.post(
+        f"{API}/sessions/{sid}/pages?upload_id=retry-key-1",
+        files={"file": ("p1.jpg", img_bytes, "image/jpeg")},
+        headers=h,
+    )
+    assert u1.status_code == 201 and u2.status_code == 201
+    assert u1.json()["page_id"] == u2.json()["page_id"]
+    assert client.get(f"{API}/sessions/{sid}", headers=h).json()["page_count"] == 1
+
+    # Expired TTL session -> 404
+    expired_cfg = dataclasses.replace(default_config, storage_dir=tmp_path / "store", archive_dir=tmp_path / "archive", session_ttl_seconds=0)
+    monkeypatch.setattr(dp_routes, "store", SessionStore(expired_cfg))
+    time_mod.sleep(0.02)
+    exp = client.post(
+        f"{API}/sessions/{sid}/pages",
+        files={"file": ("p2.jpg", img_bytes, "image/jpeg")},
+        headers=h,
+    )
+    assert exp.status_code == 404
+    assert "expired" in exp.json()["detail"].lower()
+
+
+def test_eviction_prefers_empty_sessions_over_active_scans(no_ocr, data, tmp_path, monkeypatch):
+    cfg = dataclasses.replace(default_config, storage_dir=tmp_path / "s_evict", archive_dir=tmp_path / "a_evict", max_sessions_per_user=2)
+    monkeypatch.setattr(dp_routes, "store", SessionStore(cfg))
+    h = auth("evict@example.com")
+
+    active_sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+    assert add_page(active_sid, h, data["01_clear_portrait"].pages[0]).status_code == 201
+
+    empty_sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+    third_sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+
+    # Active scan with uploaded page is preserved while the unused empty session is evicted first
+    assert client.get(f"{API}/sessions/{active_sid}", headers=h).status_code == 200
+    assert client.get(f"{API}/sessions/{empty_sid}", headers=h).status_code == 404
+    assert client.get(f"{API}/sessions/{third_sid}", headers=h).status_code == 200
+
+
+def test_concurrent_uploads_within_one_session_and_cashier_extract_forbidden(no_ocr, data, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from db.models.shop_member import ShopMember, ShopRole
+    from db.models.user import User
+
+    file_db = tmp_path / "concurrent.db"
+    conc_engine = create_engine(f"sqlite:///{file_db.as_posix()}", connect_args={"check_same_thread": False})
+    ConcSession = sessionmaker(autocommit=False, autoflush=False, bind=conc_engine)
+    Base.metadata.create_all(bind=conc_engine)
+
+    def _override_conc_db():
+        db = ConcSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_conc_db
+    try:
+        h = auth("conc@example.com")
+        sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+        p_bytes = jpeg(data["01_clear_portrait"].pages[0])
+
+        def _upload(i: int):
+            return client.post(
+                f"{API}/sessions/{sid}/pages?upload_id=conc-{i}",
+                files={"file": (f"p{i}.jpg", p_bytes, "image/jpeg")},
+                headers=h,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_upload, [1, 2]))
+
+        assert all(r.status_code == 201 for r in results), [r.text for r in results]
+        sess = client.get(f"{API}/sessions/{sid}", headers=h).json()
+        assert sess["page_count"] == 2
+
+        # Shop role enforcement: a Cashier in that shop cannot run /extract (403)
+        cashier_headers = auth("cashier_prep@example.com", shop=False)
+        with ConcSession() as db:
+            owner_user = db.query(User).filter(User.email == "conc@example.com").one()
+            cashier_user = db.query(User).filter(User.email == "cashier_prep@example.com").one()
+            from db.models.shop import Shop
+            shop = db.query(Shop).filter(Shop.owner_id == owner_user.id).one()
+            db.add(ShopMember(shop_id=shop.id, user_id=cashier_user.id, role=ShopRole.CASHIER.value))
+            db.commit()
+        c_sid = client.post(f"{API}/sessions", headers=cashier_headers).json()["session_id"]
+        assert client.post(f"{API}/sessions/{c_sid}/extract", json={"source": "processed"}, headers=cashier_headers).status_code == 403
+    finally:
+        conc_engine.dispose()

@@ -14,7 +14,7 @@ import threading
 from typing import Any, Dict, List, Literal, Optional
 
 import cv2
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -153,28 +153,31 @@ def session_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _session_images(user: User, session_id: str, source: str):
-    manifest = store.get_session(user.id, session_id)
+def _session_images(user: User, session_id: str, source: str, db: Optional[Session] = None):
+    manifest = store.get_session(user.id, session_id, db=db)
     if not manifest["pages"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add at least one page first.")
     images = []
     for page in manifest["pages"]:
         if source == "original":
-            data, entry = store.original_bytes(user.id, session_id, page["page_id"])
+            data, entry = store.original_bytes(user.id, session_id, page["page_id"], db=db)
             images.append(cv2.cvtColor(load_image(data, entry.get("filename")).rgb, cv2.COLOR_RGB2BGR))
         else:
-            images.append(store.variant_image(user.id, session_id, page["page_id"], page["selected_variant"]))
+            images.append(store.variant_image(user.id, session_id, page["page_id"], page["selected_variant"], db=db))
     return manifest, images
 
 
-def _build_session_pdf(user: User, session_id: str, source: str):
-    manifest, images = _session_images(user, session_id, source)
+def _build_pdf_from_images(images):
     try:
-        result = build_pdf(images, dpi=default_config.pdf_dpi, title="Invoice scan",
-                           max_bytes=default_config.max_pdf_bytes)
+        return build_pdf(images, dpi=default_config.pdf_dpi, title="Invoice scan",
+                         max_bytes=default_config.max_pdf_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    return manifest, result
+
+
+def _build_session_pdf(user: User, session_id: str, source: str, db: Optional[Session] = None):
+    manifest, images = _session_images(user, session_id, source, db=db)
+    return manifest, _build_pdf_from_images(images)
 
 
 # ---------------------------------------------------------------------------------------
@@ -210,23 +213,34 @@ async def assess_photo(
 
 
 @router.post("/sessions", status_code=status.HTTP_201_CREATED)
-def create_session(current_user: User = Depends(deps.get_current_user)) -> Any:
+def create_session(
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
     """Start a capture session (one invoice, one or more pages)."""
-    return session_summary(store.create_session(current_user.id))
+    return session_summary(store.create_session(current_user.id, db=db))
 
 
 @router.get("/sessions/{session_id}")
-def get_session(session_id: str, current_user: User = Depends(deps.get_current_user)) -> Any:
+def get_session(
+    session_id: str,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
     try:
-        return session_summary(store.get_session(current_user.id, session_id))
+        return session_summary(store.get_session(current_user.id, session_id, db=db))
     except SessionNotFound as exc:
         raise _not_found(exc)
 
 
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_session(session_id: str, current_user: User = Depends(deps.get_current_user)) -> Response:
+def delete_session(
+    session_id: str,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Response:
     try:
-        store.delete_session(current_user.id, session_id)
+        store.delete_session(current_user.id, session_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -244,11 +258,19 @@ async def add_page(
     auto_orientation: bool = Query(True),
     perspective: bool = Query(True),
     enhance: bool = Query(True),
+    upload_id: Optional[str] = Query(None, max_length=128),
+    x_upload_id: Optional[str] = Header(None, alias="X-Upload-Id", max_length=128),
+    db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """Upload one photo; it is analysed and corrected, and the original is kept unchanged."""
+    effective_upload_id = x_upload_id or upload_id
     try:
-        store.reserve_page_slot(current_user.id, session_id)
+        dup = store.find_page_by_upload_id(current_user.id, session_id, effective_upload_id, db=db)
+        if dup is not None:
+            entry, index = dup
+            return page_summary(session_id, entry, index)
+        store.reserve_page_slot(current_user.id, session_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     except SessionLimitError as exc:
@@ -264,13 +286,20 @@ async def add_page(
                             detail="This file is not a supported photo. Please use JPG, PNG, HEIC, WEBP, BMP or TIFF.")
     opts = PrepOptions(auto_orientation=auto_orientation, perspective=perspective, enhance=enhance)
 
-    def work():
-        prepared = prepare_page(data, display_name, opts)
-        return store.save_page(current_user.id, session_id, data, display_name, mime, prepared.variants,
-                               prepared.recommended_variant, prepared.metadata)
-
     try:
-        entry = await run_in_threadpool(_run_job, work)
+        prepared = await run_in_threadpool(_run_job, prepare_page, data, display_name, opts)
+        entry = store.save_page(
+            current_user.id,
+            session_id,
+            data,
+            display_name,
+            mime,
+            prepared.variants,
+            prepared.recommended_variant,
+            prepared.metadata,
+            client_upload_id=effective_upload_id,
+            db=db,
+        )
     except ImageInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except SessionNotFound as exc:
@@ -283,7 +312,7 @@ async def add_page(
         logger.exception("Page preparation failed")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail=f"The photo could not be processed ({type(exc).__name__}). Please retake it.")
-    manifest = store.get_session(current_user.id, session_id)
+    manifest = store.get_session(current_user.id, session_id, db=db)
     index = next(i for i, p in enumerate(manifest["pages"]) if p["page_id"] == entry["page_id"])
     return page_summary(session_id, entry, index)
 
@@ -293,43 +322,56 @@ async def reprocess_page(
     session_id: str,
     page_id: str,
     options: ReprocessOptions,
+    db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """Re-run preparation from the stored original with different options (e.g. no automatic
     rotation, keep full photo). Manual rotation is reset."""
     try:
-        data, entry = store.original_bytes(current_user.id, session_id, page_id)
+        data, entry = store.original_bytes(current_user.id, session_id, page_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     opts = PrepOptions(auto_orientation=options.auto_orientation, perspective=options.perspective,
                        deskew=options.deskew, enhance=options.enhance)
 
-    def work():
-        prepared = prepare_page(data, entry.get("filename"), opts)
-        return store.save_page(current_user.id, session_id, data, entry.get("filename"), entry.get("mime"),
-                               prepared.variants, prepared.recommended_variant, prepared.metadata, page_id=page_id)
-
     try:
-        new_entry = await run_in_threadpool(_run_job, work)
+        prepared = await run_in_threadpool(_run_job, prepare_page, data, entry.get("filename"), opts)
+        new_entry = store.save_page(
+            current_user.id,
+            session_id,
+            data,
+            entry.get("filename"),
+            entry.get("mime"),
+            prepared.variants,
+            prepared.recommended_variant,
+            prepared.metadata,
+            page_id=page_id,
+            db=db,
+        )
     except ImageInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except SessionNotFound as exc:
         raise _not_found(exc)
-    manifest = store.get_session(current_user.id, session_id)
+    manifest = store.get_session(current_user.id, session_id, db=db)
     index = next(i for i, p in enumerate(manifest["pages"]) if p["page_id"] == page_id)
     return page_summary(session_id, new_entry, index)
 
 
 @router.patch("/sessions/{session_id}/pages/{page_id}")
-def update_page(session_id: str, page_id: str, update: PageUpdate,
-                current_user: User = Depends(deps.get_current_user)) -> Any:
+def update_page(
+    session_id: str,
+    page_id: str,
+    update: PageUpdate,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
     """Manual rotation (rotate left/right/180, reset with rotation=0) and version choice."""
     if update.rotation is not None and update.rotation not in (0, 90, 180, 270):
         raise HTTPException(status_code=422, detail="Rotation must be 0, 90, 180 or 270.")
     try:
         entry = store.update_page(current_user.id, session_id, page_id, rotation=update.rotation,
-                                  rotate_by=update.rotate_by, selected_variant=update.selected_variant)
-        manifest = store.get_session(current_user.id, session_id)
+                                  rotate_by=update.rotate_by, selected_variant=update.selected_variant, db=db)
+        manifest = store.get_session(current_user.id, session_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     except ValueError as exc:
@@ -339,17 +381,27 @@ def update_page(session_id: str, page_id: str, update: PageUpdate,
 
 
 @router.delete("/sessions/{session_id}/pages/{page_id}")
-def delete_page(session_id: str, page_id: str, current_user: User = Depends(deps.get_current_user)) -> Any:
+def delete_page(
+    session_id: str,
+    page_id: str,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
     try:
-        return session_summary(store.delete_page(current_user.id, session_id, page_id))
+        return session_summary(store.delete_page(current_user.id, session_id, page_id, db=db))
     except SessionNotFound as exc:
         raise _not_found(exc)
 
 
 @router.put("/sessions/{session_id}/order")
-def reorder_pages(session_id: str, order: OrderUpdate, current_user: User = Depends(deps.get_current_user)) -> Any:
+def reorder_pages(
+    session_id: str,
+    order: OrderUpdate,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
     try:
-        return session_summary(store.reorder(current_user.id, session_id, order.page_ids))
+        return session_summary(store.reorder(current_user.id, session_id, order.page_ids, db=db))
     except SessionNotFound as exc:
         raise _not_found(exc)
     except ValueError as exc:
@@ -362,25 +414,31 @@ def page_image(
     page_id: str,
     variant: Literal["original", "corrected", "enhanced", "binarized"] = Query("enhanced"),
     size: Literal["thumb", "preview", "full"] = Query("preview"),
+    db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> Response:
     """Preview of one page version with the manual rotation applied (private, no caching)."""
     try:
         if size == "full":
-            img = store.variant_image(current_user.id, session_id, page_id, variant)
+            img = store.variant_image(current_user.id, session_id, page_id, variant, db=db)
             ok, enc = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
             return Response(enc.tobytes(), media_type="image/png", headers={"Cache-Control": "private, no-store"})
-        data = store.preview_jpeg(current_user.id, session_id, page_id, variant, size)
+        data = store.preview_jpeg(current_user.id, session_id, page_id, variant, size, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/sessions/{session_id}/pages/{page_id}/original")
-def page_original(session_id: str, page_id: str, current_user: User = Depends(deps.get_current_user)) -> Response:
+def page_original(
+    session_id: str,
+    page_id: str,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Response:
     """The photo exactly as uploaded (never modified)."""
     try:
-        data, entry = store.original_bytes(current_user.id, session_id, page_id)
+        data, entry = store.original_bytes(current_user.id, session_id, page_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/bmp": "bmp",
@@ -398,11 +456,16 @@ def page_original(session_id: str, page_id: str, current_user: User = Depends(de
 
 
 @router.post("/sessions/{session_id}/pdf")
-async def session_pdf(session_id: str, request: OutputRequest,
-                      current_user: User = Depends(deps.get_current_user)) -> Response:
+async def session_pdf(
+    session_id: str,
+    request: OutputRequest,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Response:
     """Build the PDF of the selected page versions, in page order."""
     try:
-        manifest, result = await run_in_threadpool(_run_job, _build_session_pdf, current_user, session_id, request.source)
+        _, images = _session_images(current_user, session_id, request.source, db=db)
+        result = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
     except SessionNotFound as exc:
         raise _not_found(exc)
     return Response(result.data, media_type="application/pdf", headers={
@@ -430,30 +493,31 @@ async def extract_from_session(
             detail="Access to invoice scanning and preparation is restricted to Managers and Owners.",
         )
     try:
-        manifest = store.get_session(current_user.id, session_id)
+        manifest = store.get_session(current_user.id, session_id, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     pages = manifest["pages"]
     if not pages:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add at least one page first.")
 
-    def build():
+    try:
         if request.source == "original" and len(pages) == 1:
             # Exactly what the scanner sent before this layer existed: the photo itself
-            data, entry = store.original_bytes(current_user.id, session_id, pages[0]["page_id"])
+            data, entry = store.original_bytes(current_user.id, session_id, pages[0]["page_id"], db=db)
             ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/bmp": ".bmp",
                    "image/tiff": ".tiff"}.get(entry.get("mime"))
             if ext:
-                return data, f"invoice-photo{ext}", None
-            # Formats the existing OCR upload does not accept (HEIC) go as a PDF of the
-            # decoded original pixels, still without any correction.
-            _, pdf = _build_session_pdf(current_user, session_id, "original")
-            return pdf.data, "invoice-scan.pdf", pdf
-        _, pdf = _build_session_pdf(current_user, session_id, request.source)
-        return pdf.data, "invoice-scan.pdf", pdf
+                document, doc_name, pdf = data, f"invoice-photo{ext}", None
+            else:
+                # Formats the existing OCR upload does not accept (HEIC) go as a PDF of the decoded original pixels
+                _, images = _session_images(current_user, session_id, "original", db=db)
+                pdf = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
+                document, doc_name = pdf.data, "invoice-scan.pdf"
+        else:
+            _, images = _session_images(current_user, session_id, request.source, db=db)
+            pdf = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
+            document, doc_name = pdf.data, "invoice-scan.pdf"
 
-    try:
-        document, doc_name, pdf = await run_in_threadpool(_run_job, build)
         extraction = await run_in_threadpool(
             invoice_service.extract_invoice_from_bytes,
             file_bytes=document, filename=doc_name, db=db, shop_id=shop.id)
@@ -472,9 +536,13 @@ async def extract_from_session(
 
     archive_id = None
     try:
-        pdf_bytes = pdf.data if pdf is not None else _build_session_pdf(current_user, session_id, "original")[1].data
+        if pdf is not None:
+            pdf_bytes = pdf.data
+        else:
+            _, orig_images = _session_images(current_user, session_id, "original", db=db)
+            pdf_bytes = await run_in_threadpool(_run_job, lambda: _build_pdf_from_images(orig_images).data)
         archive_id = store.archive(current_user.id, session_id, getattr(extraction, "id", "invoice"), pdf_bytes,
-                                   extra={"source": request.source})
+                                   extra={"source": request.source}, db=db)
     except Exception:  # archiving must never lose the extraction result
         logger.exception("Archiving prepared invoice failed")
 

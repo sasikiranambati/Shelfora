@@ -253,6 +253,7 @@ export interface UploadOptions {
   /** Called once the whole file has been sent and the server is working on it. */
   onUploadComplete?: () => void;
   signal?: AbortSignal;
+  headers?: Record<string, string>;
 }
 
 /**
@@ -266,6 +267,11 @@ export function uploadWithProgress<T>(endpoint: string, body: FormData, options:
     xhr.open('POST', url);
     const token = getAccessToken();
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    if (options.headers) {
+      for (const [key, value] of Object.entries(options.headers)) {
+        xhr.setRequestHeader(key, value);
+      }
+    }
 
     let uploadDone = false;
     const markUploadDone = () => {
@@ -298,7 +304,7 @@ export function uploadWithProgress<T>(endpoint: string, body: FormData, options:
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(data as T);
       } else {
-        reject(toApiError(xhr.status, xhr.statusText, data, endpoint));
+        reject(toApiError(xhr.status, xhr.statusText, data, endpoint, token));
       }
     };
     xhr.onerror = () => {
