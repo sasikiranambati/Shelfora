@@ -108,7 +108,7 @@ The store gets very busy in the evenings because of students and people returnin
 **Location:** Kuragallu Village Road
 **Date:** November 2026
 
-The store handles around 150 customers daily and receives 3–4 supplier invoices. Billing is done using a pre-printed bill pad and calculator.
+The store handles around 60 customers daily and receives 3–4 supplier invoices. Billing is done using a pre-printed bill pad and calculator.
 
 **Interview Notes:**
 He explained that price changes are usually communicated by the owner verbally or through supplier bills. Since different people work at the counter, there are chances of someone using an old price without knowing that it has changed. This can also create confusion while checking the day's cash and billing records. Having updated prices available at the counter would make the process easier for everyone.
