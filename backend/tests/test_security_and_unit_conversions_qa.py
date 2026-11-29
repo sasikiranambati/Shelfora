@@ -517,12 +517,20 @@ def test_doc_prep_ocr_concurrency_env_overrides(monkeypatch):
     from services.document_prep import config as dp_cfg_mod
 
     try:
-        monkeypatch.setenv("DOC_PREP_MAX_PARALLEL_OCR", "1")
-        monkeypatch.setenv("DOC_PREP_MAX_CONCURRENT_JOBS", "1")
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.delenv("DOC_PREP_MAX_PARALLEL_OCR", raising=False)
+        monkeypatch.delenv("DOC_PREP_MAX_CONCURRENT_JOBS", raising=False)
         importlib.reload(dp_cfg_mod)
         assert dp_cfg_mod.default_config.max_parallel_ocr == 1
         assert dp_cfg_mod.default_config.max_concurrent_jobs == 1
+
+        monkeypatch.setenv("DOC_PREP_MAX_PARALLEL_OCR", "2")
+        monkeypatch.setenv("DOC_PREP_MAX_CONCURRENT_JOBS", "2")
+        importlib.reload(dp_cfg_mod)
+        assert dp_cfg_mod.default_config.max_parallel_ocr == 2
+        assert dp_cfg_mod.default_config.max_concurrent_jobs == 2
     finally:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
         monkeypatch.delenv("DOC_PREP_MAX_PARALLEL_OCR", raising=False)
         monkeypatch.delenv("DOC_PREP_MAX_CONCURRENT_JOBS", raising=False)
         importlib.reload(dp_cfg_mod)

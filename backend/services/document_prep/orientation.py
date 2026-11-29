@@ -118,6 +118,7 @@ def detect_orientation(
     analysis: Optional[TextAnalysis] = None,
     ocr_fn: Optional[OcrFunction] = None,
     ocr_max_side: int = 1800,
+    max_workers: int = 2,
 ) -> OrientationResult:
     """Decide the clockwise cardinal rotation and residual skew for a page image (BGR or gray)."""
     a = analysis or analyze_text(img)
@@ -165,9 +166,13 @@ def detect_orientation(
         try:
             cands = (base, (base + 180) % 360)
             views = [_deskewed_view(small, c, skew) for c in cands]
-            with ThreadPoolExecutor(max_workers=2) as pool:  # separate OCR worker processes
-                for cand, readout in zip(cands, pool.map(ocr_fn, views)):
-                    readouts[cand] = readout
+            if max_workers <= 1:
+                for cand, view in zip(cands, views):
+                    readouts[cand] = ocr_fn(view)
+            else:
+                with ThreadPoolExecutor(max_workers=min(2, max_workers)) as pool:  # separate OCR worker processes
+                    for cand, readout in zip(cands, pool.map(ocr_fn, views)):
+                        readouts[cand] = readout
             s_base = readouts[base].score
             s_flip = readouts[(base + 180) % 360].score
             evidence["ocr_scores"] = {str(base): s_base, str((base + 180) % 360): s_flip}

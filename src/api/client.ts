@@ -14,6 +14,16 @@ const normalizedUrl = rawUrl.replace(/\/+$/, '').replace(/\/api\/v1$/i, '');
 const API_BASE_URL = (isBrowser && env.DEV && (normalizedUrl === '' || normalizedUrl.includes('localhost') || normalizedUrl.includes('127.0.0.1')))
   ? ''
   : (normalizedUrl || 'http://127.0.0.1:8000');
+
+/**
+ * Resolve an API endpoint path against the configured backend origin (VITE_API_URL in production).
+ */
+export function resolveApiUrl(endpoint: string): string {
+  if (/^https?:\/\//i.test(endpoint)) return endpoint;
+  return `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+}
+
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 110_000;
 const TOKEN_KEY = 'shoppulse_token';
 const NETWORK_ERROR_MESSAGE = env.DEV
   ? 'Unable to connect to Shelfora backend server. Please verify the backend is running on http://127.0.0.1:8000.'
@@ -140,7 +150,7 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
   const { params, headers: customHeaders, ...restOptions } = options;
 
   // Build query string if params are provided
-  let url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  let url = resolveApiUrl(endpoint);
   if (params) {
     const searchParams = new URLSearchParams();
     Object.entries(params).forEach(([key, val]) => {
@@ -254,6 +264,8 @@ export interface UploadOptions {
   onUploadComplete?: () => void;
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  /** Request timeout in milliseconds (0 disables timeout; defaults to DEFAULT_UPLOAD_TIMEOUT_MS). */
+  timeoutMs?: number;
 }
 
 /**
@@ -261,10 +273,12 @@ export interface UploadOptions {
  * byte counts (fetch cannot report upload progress). Errors match apiClient's.
  */
 export function uploadWithProgress<T>(endpoint: string, body: FormData, options: UploadOptions = {}): Promise<T> {
-  const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const url = resolveApiUrl(endpoint);
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
+    const timeoutMs = options.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
+    if (timeoutMs > 0) xhr.timeout = timeoutMs;
     const token = getAccessToken();
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     if (options.headers) {
@@ -308,8 +322,21 @@ export function uploadWithProgress<T>(endpoint: string, body: FormData, options:
       }
     };
     xhr.onerror = () => {
+      markUploadDone();
       console.error(`[Shelfora API] NETWORK_OR_CORS_FAILURE uploading to ${url}`);
       reject(new ApiError(NETWORK_ERROR_MESSAGE, 0, null, 'NETWORK_OR_CORS_FAILURE'));
+    };
+    xhr.ontimeout = () => {
+      markUploadDone();
+      console.error(`[Shelfora API] TIMEOUT uploading to ${url} after ${timeoutMs}ms`);
+      reject(
+        new ApiError(
+          'Photo processing took too long on the server. Please try again or use "Upload PDF or file".',
+          408,
+          null,
+          'TIMEOUT',
+        ),
+      );
     };
     xhr.onabort = () => reject(new ApiError('Upload cancelled.', 0, null, 'ABORTED'));
 

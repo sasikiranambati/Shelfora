@@ -4,7 +4,7 @@
  * Connects to the ShopPulse FastAPI backend voice endpoints.
  */
 
-import { apiClient } from './client';
+import { apiClient, getAccessToken, resolveApiUrl } from './client';
 
 export interface VoiceProductCandidate {
   id: string;
@@ -156,9 +156,13 @@ export const voiceApi = {
     }
     formData.append('language_code', languageCode);
 
-    // Call raw fetch via client baseUrl logic or proxy
-    const res = await fetch('/api/v1/voice/upload-audio', {
+    const token = getAccessToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch(resolveApiUrl('/api/v1/voice/upload-audio'), {
       method: 'POST',
+      headers,
       body: formData,
     });
 

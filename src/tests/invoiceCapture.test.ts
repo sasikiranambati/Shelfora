@@ -15,9 +15,9 @@ import {
   validatePhotoFile,
   workflowStepIndex,
 } from '../components/invoice-capture/prepHelpers';
-import { documentPrepApi, pageImageUrl, type PreparedPage, type PrepSession } from '../api/documentPrep';
+import { documentPrepApi, fetchBlob, pageImageUrl, type PreparedPage, type PrepSession } from '../api/documentPrep';
 import { ScanSessionManager, isSessionExpiredError } from '../components/invoice-capture/sessionManager';
-import { ApiError } from '../api/client';
+import { ApiError, DEFAULT_UPLOAD_TIMEOUT_MS, resolveApiUrl, uploadWithProgress } from '../api/client';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -306,5 +306,54 @@ describe('ScanSessionManager lifecycle & auto-recovery', () => {
       }),
     ).rejects.toThrow(/Unauthorized/);
     expect(api.createSession).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('cross-origin URL resolution, HTML guard, and XHR timeouts', () => {
+  it('resolves relative API endpoints against configured backend origin and leaves absolute URLs unchanged', () => {
+    expect(resolveApiUrl('/api/v1/invoices/extract')).toMatch(/^https?:\/\/.+\/api\/v1\/invoices\/extract$/);
+    expect(resolveApiUrl('/api/v1/invoices/confirm')).toMatch(/^https?:\/\/.+\/api\/v1\/invoices\/confirm$/);
+    expect(resolveApiUrl('/api/v1/voice/upload-audio')).toMatch(/^https?:\/\/.+\/api\/v1\/voice\/upload-audio$/);
+    expect(resolveApiUrl('https://api.example.com/custom')).toBe('https://api.example.com/custom');
+  });
+
+  it('fetchBlob resolves relative URLs against API base and rejects HTML SPA fallback responses', async () => {
+    const fetchMock = vi.fn(async () => new Response('<html><body>SPA</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchBlob('/api/v1/document-prep/sessions/s1/pdf')).rejects.toThrow(/HTML/);
+    const [calledUrl] = fetchMock.mock.calls[0] as unknown as [string];
+    expect(calledUrl).toBe(resolveApiUrl('/api/v1/document-prep/sessions/s1/pdf'));
+  });
+
+  it('uploadWithProgress sets default timeout, finishes loading indicator, and rejects with TIMEOUT on hang', async () => {
+    let completed = false;
+    let recordedTimeout = -1;
+    class HangingXHR {
+      upload: Record<string, unknown> = {};
+      status = 0;
+      statusText = '';
+      responseText = '';
+      timeout = 0;
+      ontimeout: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      getResponseHeader() { return ''; }
+      send() {
+        recordedTimeout = this.timeout;
+        this.ontimeout?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', HangingXHR as any);
+    await expect(
+      uploadWithProgress('/api/v1/document-prep/sessions/s1/pages', new FormData(), {
+        onUploadComplete: () => { completed = true; },
+      }),
+    ).rejects.toMatchObject({ status: 408, category: 'TIMEOUT' });
+    expect(recordedTimeout).toBe(DEFAULT_UPLOAD_TIMEOUT_MS);
+    expect(completed).toBe(true);
   });
 });

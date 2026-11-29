@@ -93,7 +93,11 @@ def _parse_worker_error(stderr: str) -> Tuple[Optional[str], str]:
     return None, (stderr or "").strip()[-500:]
 
 
-def run_ocr_on_preprocessed_png(png_bytes: bytes, psm_mode: str = "auto") -> Dict[str, Any]:
+def run_ocr_on_preprocessed_png(
+    png_bytes: bytes,
+    psm_mode: str = "auto",
+    timeout_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
     """Runs the Node tesseract.js worker on an already preprocessed PNG."""
     if not WORKER_PATH.exists():
         raise OcrUnavailableError(f"OCR worker script not found at {WORKER_PATH}")
@@ -120,6 +124,9 @@ def run_ocr_on_preprocessed_png(png_bytes: bytes, psm_mode: str = "auto") -> Dic
         if psm_mode:
             cmd.append(str(psm_mode))
 
+        effective_timeout = (
+            max(1.0, float(timeout_seconds)) if timeout_seconds is not None else OCR_TIMEOUT_SECONDS
+        )
         try:
             result = subprocess.run(
                 cmd,
@@ -127,14 +134,14 @@ def run_ocr_on_preprocessed_png(png_bytes: bytes, psm_mode: str = "auto") -> Dic
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=OCR_TIMEOUT_SECONDS,
+                timeout=effective_timeout,
                 check=False,
                 env=_worker_env(),
             )
         except FileNotFoundError:
             raise OcrUnavailableError("Node.js is not installed or not on PATH; it is required for backend OCR.")
         except subprocess.TimeoutExpired:
-            raise OcrUnavailableError(f"OCR engine timed out after {OCR_TIMEOUT_SECONDS}s.")
+            raise OcrUnavailableError(f"OCR engine timed out after {effective_timeout:g}s.")
 
         if result.returncode != 0:
             code, message = _parse_worker_error(result.stderr)

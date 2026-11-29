@@ -424,3 +424,64 @@ def test_concurrent_uploads_within_one_session_and_cashier_extract_forbidden(no_
         assert client.post(f"{API}/sessions/{c_sid}/extract", json={"source": "processed"}, headers=cashier_headers).status_code == 403
     finally:
         conc_engine.dispose()
+
+
+def test_prepare_page_respects_sequential_ocr_budget_and_gracefully_handles_timeout(data):
+    """Production low-RAM containers run OCR sequentially (max_parallel_ocr=1) and stay within budget."""
+    import threading
+    from services.document_prep.config import DocumentPrepConfig
+    from services.document_prep.ocr_scoring import OcrReadout
+
+    ok, enc = cv2.imencode(".png", data["09_low_light"].pages[0])
+    img_bytes = enc.tobytes()
+
+    active = 0
+    peak_active = 0
+    lock = threading.Lock()
+
+    def _tracked_ocr(img):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            return OcrReadout(text="INVOICE 100.00", mean_confidence=85.0, words=3,
+                              confident_words=3, confident_chars=12, numeric_tokens=1, score=25.0)
+        finally:
+            with lock:
+                active -= 1
+
+    seq_cfg = dataclasses.replace(default_config, max_parallel_ocr=1, max_concurrent_jobs=1, ocr_time_budget_seconds=30.0)
+    res = dp_pipeline.prepare_page(img_bytes, "low_light.png", config=seq_cfg, ocr_fn=_tracked_ocr, variant_ocr_fn=_tracked_ocr)
+    assert peak_active == 1
+    assert res.recommended_variant in ("original", "corrected", "enhanced", "binarized")
+
+    # Exhausted time budget or OCR engine timeout falls back to rule-based selection cleanly without crashing
+    def _timeout_ocr(_img):
+        raise dp_routes.OcrUnavailableError("OCR engine timed out after 25s.")
+
+    zero_budget_cfg = dataclasses.replace(default_config, max_parallel_ocr=1, ocr_time_budget_seconds=0.0)
+    fallback = dp_pipeline.prepare_page(img_bytes, "low_light.png", config=zero_budget_cfg, ocr_fn=_timeout_ocr, variant_ocr_fn=_timeout_ocr)
+    assert fallback.metadata["selection"]["method"] == "rules"
+    assert fallback.recommended_variant in fallback.variants
+
+
+def test_extract_endpoint_returns_503_on_ocr_timeout_without_corrupting_session(no_ocr, data, monkeypatch):
+    """When extraction OCR times out, session pages stay intact so retry succeeds."""
+    h = auth("retry_ocr@example.com")
+    sid = client.post(f"{API}/sessions", headers=h).json()["session_id"]
+    assert add_page(sid, h, data["01_clear_portrait"].pages[0]).status_code == 201
+
+    def _timeout_extract(file_bytes, filename, db, shop_id):
+        raise dp_routes.OcrUnavailableError("OCR engine timed out after 90s.")
+
+    monkeypatch.setattr(dp_routes.invoice_service, "extract_invoice_from_bytes", _timeout_extract)
+    fail_res = client.post(f"{API}/sessions/{sid}/extract", json={"source": "processed"}, headers=h)
+    assert fail_res.status_code == 503
+
+    # Session still holds the prepared page, so retry succeeds immediately
+    from schemas.invoice import InvoiceExtractResponse
+    monkeypatch.setattr(dp_routes.invoice_service, "extract_invoice_from_bytes", lambda **kw: InvoiceExtractResponse(id="inv_retry_ok"))
+    ok_res = client.post(f"{API}/sessions/{sid}/extract", json={"source": "processed"}, headers=h)
+    assert ok_res.status_code == 200
+    assert ok_res.json()["extraction"]["id"] == "inv_retry_ok"

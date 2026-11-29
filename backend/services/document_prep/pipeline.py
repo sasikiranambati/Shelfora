@@ -127,9 +127,24 @@ def prepare_page(
         timings[name] = round((time.perf_counter() - start) * 1000.0, 1)
 
     use_ocr = opts.use_ocr if opts.use_ocr is not None else (config.use_ocr_for_orientation and ocr_engine_available())
+    ocr_deadline = time.monotonic() + max(0.0, float(config.ocr_time_budget_seconds))
     if use_ocr:
-        ocr_fn = ocr_fn or run_raw_ocr
-        variant_ocr_fn = variant_ocr_fn or run_pipeline_ocr
+        def _bounded_timeout() -> float:
+            remaining = ocr_deadline - time.monotonic()
+            return max(1.0, min(float(config.ocr_call_timeout_seconds), remaining))
+
+        def _default_raw_ocr(img: np.ndarray) -> OcrReadout:
+            if time.monotonic() >= ocr_deadline:
+                raise TimeoutError("Document prep OCR budget reached.")
+            return run_raw_ocr(img, timeout_seconds=_bounded_timeout())
+
+        def _default_pipeline_ocr(img: np.ndarray) -> OcrReadout:
+            if time.monotonic() >= ocr_deadline:
+                raise TimeoutError("Document prep OCR budget reached.")
+            return run_pipeline_ocr(img, timeout_seconds=_bounded_timeout())
+
+        ocr_fn = ocr_fn or _default_raw_ocr
+        variant_ocr_fn = variant_ocr_fn or _default_pipeline_ocr
     else:
         ocr_fn = None
         variant_ocr_fn = None
@@ -196,7 +211,8 @@ def prepare_page(
     s = time.perf_counter()
     page_analysis = an.analyze_text(page, config.analysis_max_side) if page is not working else input_analysis
     orient: OrientationResult = detect_orientation(page, page_analysis, ocr_fn=ocr_fn,
-                                                   ocr_max_side=config.orientation_ocr_max_side)
+                                                   ocr_max_side=config.orientation_ocr_max_side,
+                                                   max_workers=config.max_parallel_ocr)
     rotation = orient.rotation_cw if opts.auto_orientation else 0
     corrected = an.rotate_cardinal_cw(page, rotation)
     steps.append(_step(
@@ -333,49 +349,57 @@ def prepare_page(
     recommended = final_default
     needs_choice = False
     if compare and variant_ocr_fn is not None and quality_before.grade != "UNREADABLE":
-        scores: Dict[str, Dict[str, float]] = {}
-        try:
-            names = [n for n in VARIANT_ORDER if n in variants]
-            # Each OCR run is a separate worker process, so variants are read in parallel.
-            with ThreadPoolExecutor(max_workers=min(len(names), max(1, config.max_parallel_ocr))) as pool:
-                readouts = dict(zip(names, pool.map(lambda n: variant_ocr_fn(variants[n]), names)))
-            for name in names:
-                r = readouts[name]
-                scores[name] = {"score": r.score, "confident_words": r.confident_words,
-                                "arithmetic_rows": r.arithmetic_rows,
-                                "numeric_tokens": r.numeric_tokens, "mean_confidence": round(r.mean_confidence, 1)}
-            # Ties go to the corrected page, never to the uncorrected original
-            best = max(scores, key=lambda k: (scores[k]["score"], SELECTION_PRIORITY[k]))
-            base_score = scores[final_default]["score"]
-            selection = {"method": "ocr_comparison", "scores": scores, "default": final_default}
-            if best == "original" and "corrected" in scores and (rotation or deskew_applied or (det and det.should_warp)):
-                # The uncorrected photo only "wins" when the old engine happens to cope with it;
-                # keep the geometrically corrected page unless it is clearly worse.
-                if scores["corrected"]["score"] >= scores["original"]["score"] * (1 - config.variant_ocr_margin) - 2:
-                    best = "corrected"
-            # Do not keep an enhanced variant when the unenhanced corrected page actually read better.
-            corrected_beat_enhanced = (
-                final_default == "enhanced"
-                and best == "corrected"
-                and scores[best]["score"] > base_score + 2
-            )
-            if corrected_beat_enhanced or (
-                best != final_default and scores[best]["score"] > base_score * (1 + config.variant_ocr_margin) + 2
-            ):
-                recommended = best
-                selection["chosen"] = best
-                selection["reason"] = (f"\"{VARIANT_LABELS[best]}\" read better than \"{VARIANT_LABELS[final_default]}\" "
-                                       "in a test reading")
-            else:
-                selection["chosen"] = final_default
-                selection["reason"] = f"\"{VARIANT_LABELS[final_default]}\" read as well as or better than the other versions in a test reading"
-            if scores[recommended]["score"] < 15:
-                needs_choice = True
-                selection["reason"] += "; OCR evidence is weak, please pick the clearest version"
-        except Exception as exc:  # OCR is supporting evidence only
-            logger.warning("Variant OCR comparison failed: %s", exc)
+        if use_ocr and time.monotonic() >= ocr_deadline:
+            logger.warning("Skipping variant OCR comparison: prep time budget exceeded.")
             selection = {"method": "rules", "scores": {}, "chosen": final_default,
-                         "reason": f"OCR comparison unavailable ({type(exc).__name__})"}
+                         "reason": "OCR time budget exceeded; rule-based choice"}
+        else:
+            scores: Dict[str, Dict[str, float]] = {}
+            try:
+                names = [n for n in VARIANT_ORDER if n in variants]
+                if config.max_parallel_ocr <= 1:
+                    readouts = {n: variant_ocr_fn(variants[n]) for n in names}
+                else:
+                    # Each OCR run is a separate worker process, so variants are read in parallel.
+                    with ThreadPoolExecutor(max_workers=min(len(names), max(1, config.max_parallel_ocr))) as pool:
+                        readouts = dict(zip(names, pool.map(lambda n: variant_ocr_fn(variants[n]), names)))
+                for name in names:
+                    r = readouts[name]
+                    scores[name] = {"score": r.score, "confident_words": r.confident_words,
+                                    "arithmetic_rows": r.arithmetic_rows,
+                                    "numeric_tokens": r.numeric_tokens, "mean_confidence": round(r.mean_confidence, 1)}
+                # Ties go to the corrected page, never to the uncorrected original
+                best = max(scores, key=lambda k: (scores[k]["score"], SELECTION_PRIORITY[k]))
+                base_score = scores[final_default]["score"]
+                selection = {"method": "ocr_comparison", "scores": scores, "default": final_default}
+                if best == "original" and "corrected" in scores and (rotation or deskew_applied or (det and det.should_warp)):
+                    # The uncorrected photo only "wins" when the old engine happens to cope with it;
+                    # keep the geometrically corrected page unless it is clearly worse.
+                    if scores["corrected"]["score"] >= scores["original"]["score"] * (1 - config.variant_ocr_margin) - 2:
+                        best = "corrected"
+                # Do not keep an enhanced variant when the unenhanced corrected page actually read better.
+                corrected_beat_enhanced = (
+                    final_default == "enhanced"
+                    and best == "corrected"
+                    and scores[best]["score"] > base_score + 2
+                )
+                if corrected_beat_enhanced or (
+                    best != final_default and scores[best]["score"] > base_score * (1 + config.variant_ocr_margin) + 2
+                ):
+                    recommended = best
+                    selection["chosen"] = best
+                    selection["reason"] = (f"\"{VARIANT_LABELS[best]}\" read better than \"{VARIANT_LABELS[final_default]}\" "
+                                           "in a test reading")
+                else:
+                    selection["chosen"] = final_default
+                    selection["reason"] = f"\"{VARIANT_LABELS[final_default]}\" read as well as or better than the other versions in a test reading"
+                if scores[recommended]["score"] < 15:
+                    needs_choice = True
+                    selection["reason"] += "; OCR evidence is weak, please pick the clearest version"
+            except Exception as exc:  # OCR is supporting evidence only
+                logger.warning("Variant OCR comparison failed: %s", exc)
+                selection = {"method": "rules", "scores": {}, "chosen": final_default,
+                             "reason": f"OCR comparison unavailable ({type(exc).__name__})"}
     else:
         selection["reason"] = ("Clear page; no comparison needed" if not compare
                                else "OCR engine not available; rule-based choice")

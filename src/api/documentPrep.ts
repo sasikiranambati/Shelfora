@@ -3,7 +3,7 @@
  * @description Client for the invoice photo preparation API (/api/v1/document-prep).
  * Capture -> automatic correction -> manual review -> PDF -> existing OCR extraction.
  */
-import { apiClient, getAccessToken, uploadWithProgress, ApiError, type UploadOptions } from './client';
+import { apiClient, getAccessToken, resolveApiUrl, uploadWithProgress, ApiError, type UploadOptions } from './client';
 
 const BASE = '/api/v1/document-prep';
 
@@ -174,7 +174,7 @@ export async function fetchBlob(url: string, init: RequestInit = {}): Promise<Bl
   if (token) headers['Authorization'] = `Bearer ${token}`;
   let res: Response;
   try {
-    res = await fetch(url, { ...init, headers });
+    res = await fetch(resolveApiUrl(url), { ...init, headers });
   } catch (err: any) {
     throw new ApiError('Unable to reach the server. Check your connection and try again.', 0, err, 'NETWORK_ERROR');
   }
@@ -187,6 +187,10 @@ export async function fetchBlob(url: string, init: RequestInit = {}): Promise<Bl
       // not JSON
     }
     throw new ApiError(detail, res.status);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new ApiError('Received HTML instead of document data. Check VITE_API_URL configuration.', 502);
   }
   return res.blob();
 }

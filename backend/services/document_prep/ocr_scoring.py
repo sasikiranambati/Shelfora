@@ -128,21 +128,25 @@ def summarize_ocr(result: Dict) -> OcrReadout:
     )
 
 
-def run_raw_ocr(img: np.ndarray, psm: str = "3") -> OcrReadout:
+def run_raw_ocr(img: np.ndarray, psm: str = "3", timeout_seconds: Optional[float] = None) -> OcrReadout:
     """OCR an image exactly as given (no existing-pipeline preprocessing)."""
     from services.ocr import run_ocr_on_preprocessed_png
 
-    return summarize_ocr(run_ocr_on_preprocessed_png(_encode_png(img), psm_mode=psm))
+    return summarize_ocr(
+        run_ocr_on_preprocessed_png(_encode_png(img), psm_mode=psm, timeout_seconds=timeout_seconds)
+    )
 
 
-def run_pipeline_ocr(img: np.ndarray, psm: str = "3") -> OcrReadout:
+def run_pipeline_ocr(img: np.ndarray, psm: str = "3", timeout_seconds: Optional[float] = None) -> OcrReadout:
     """OCR an image the way the existing invoice pipeline does: its own AdaptiveImageProcessor,
     then the tesseract.js worker. This is what the prepared document will actually go through."""
     from services.grocery_ocr.processors.image_processor import AdaptiveImageProcessor
     from services.ocr import run_ocr_on_preprocessed_png
 
     prepared = AdaptiveImageProcessor().preprocess(_encode_png(img)).processed_bytes
-    return summarize_ocr(run_ocr_on_preprocessed_png(prepared, psm_mode=psm))
+    return summarize_ocr(
+        run_ocr_on_preprocessed_png(prepared, psm_mode=psm, timeout_seconds=timeout_seconds)
+    )
 
 
 OcrFunction = Callable[[np.ndarray], OcrReadout]

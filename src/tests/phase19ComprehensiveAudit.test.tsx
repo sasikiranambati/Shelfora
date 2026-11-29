@@ -92,7 +92,7 @@ describe('Phase 19 — Unit Conversion & Basis Detection Safeguards', () => {
   it('InvoiceScanner uses authenticated Bearer fetch for Excel export and passes conversion_factor', () => {
     const src = readFileSync(resolve(__dirname, '../pages/InvoiceScanner.tsx'), 'utf8');
     expect(src).not.toMatch(/<a[^>]+href=\{`\/api\/v1\/invoices\/\$\{extractedData\.id\}\/excel`/);
-    expect(src).toMatch(/fetch\(`\/api\/v1\/invoices\/\$\{extractedData\.id\}\/excel`/);
+    expect(src).toMatch(/fetch\(resolveApiUrl\(`\/api\/v1\/invoices\/\$\{extractedData\.id\}\/excel`\),\s*\{\s*headers\s*\}\)/);
     expect(src).toMatch(/conversion_factor:\s*Number\(i\.conversion_factor\)/);
     expect(src).toMatch(/inventory_unit:\s*normInvUnit!/);
   });

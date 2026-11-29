@@ -35,6 +35,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+_IS_PRODUCTION = os.environ.get("ENVIRONMENT", "").strip().lower() == "production"
 
 
 @dataclass(frozen=True)
@@ -71,10 +72,13 @@ class DocumentPrepConfig:
     max_pages_per_session: int = _env_int("DOC_PREP_MAX_PAGES", 10)
     max_pdf_bytes: int = 25 * 1024 * 1024  # existing OCR upload limit
 
-    # ---- Variant comparison --------------------------------------------------
+    # ---- Variant comparison & OCR budgets ----------------------------------
     compare_variants_with_ocr: bool = _env_bool("DOC_PREP_COMPARE_VARIANTS", True)
     variant_ocr_margin: float = 0.04  # relative score margin needed to override the default choice
-    max_parallel_ocr: int = _env_int("DOC_PREP_MAX_PARALLEL_OCR", 3)
+    # Default to sequential 1-worker execution in production to stay safely within 512 MB RAM containers.
+    max_parallel_ocr: int = _env_int("DOC_PREP_MAX_PARALLEL_OCR", 1 if _IS_PRODUCTION else 3)
+    ocr_call_timeout_seconds: float = _env_float("DOC_PREP_OCR_CALL_TIMEOUT_SECONDS", 25.0)
+    ocr_time_budget_seconds: float = _env_float("DOC_PREP_OCR_TIME_BUDGET_SECONDS", 35.0)
 
     # ---- Storage --------------------------------------------------------------
     storage_dir: Path = Path(os.environ.get("DOC_PREP_STORAGE_DIR", str(BACKEND_DIR / "storage" / "doc_prep")))
@@ -83,7 +87,7 @@ class DocumentPrepConfig:
     )
     session_ttl_seconds: int = _env_int("DOC_PREP_SESSION_TTL_SECONDS", 6 * 3600)
     max_sessions_per_user: int = _env_int("DOC_PREP_MAX_SESSIONS_PER_USER", 25)
-    max_concurrent_jobs: int = _env_int("DOC_PREP_MAX_CONCURRENT_JOBS", 2)
+    max_concurrent_jobs: int = _env_int("DOC_PREP_MAX_CONCURRENT_JOBS", 1 if _IS_PRODUCTION else 2)
 
 
 default_config = DocumentPrepConfig()

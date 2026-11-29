@@ -18,7 +18,7 @@ import {
   Settings2,
 } from 'lucide-react';
 import { detectIsLooseProduct, detectDefaultBasisUnit } from '../utils/looseProductPricing';
-import { getAccessToken } from '../api/client';
+import { getAccessToken, resolveApiUrl } from '../api/client';
 import { documentPrepApi, type PhotoAssessment, type PrepExtractResult } from '../api/documentPrep';
 import {
   applyLineEdit,
@@ -294,21 +294,30 @@ export const InvoiceScanner: React.FC = () => {
       await new Promise((r) => setTimeout(r, 600));
 
       setProgressStage('Extracting spatial tokens & table structure...');
-      const response = await fetch('/api/v1/invoices/extract', {
+      const response = await fetch(resolveApiUrl('/api/v1/invoices/extract'), {
         method: 'POST',
         headers,
         body: formData,
       });
 
+      const contentType = response.headers.get('content-type') || '';
       if (!response.ok) {
         let errMessage = 'Failed to extract invoice data.';
         try {
-          const errBody = await response.json();
-          errMessage = errBody.detail || errMessage;
+          if (contentType.includes('application/json')) {
+            const errBody = await response.json();
+            errMessage = errBody.detail || errMessage;
+          } else {
+            errMessage = `Server returned ${response.status}. Please check backend availability and try again.`;
+          }
         } catch {
           // ignore json parse error
         }
         throw new Error(errMessage);
+      }
+
+      if (contentType && !contentType.includes('application/json')) {
+        throw new Error('Unexpected response from server while extracting invoice. Please check VITE_API_URL.');
       }
 
       setProgressStage('Validating price hierarchy & mathematical consistency...');
@@ -605,7 +614,7 @@ export const InvoiceScanner: React.FC = () => {
         }),
       };
 
-      const res = await fetch('/api/v1/invoices/confirm', {
+      const res = await fetch(resolveApiUrl('/api/v1/invoices/confirm'), {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
@@ -765,7 +774,7 @@ export const InvoiceScanner: React.FC = () => {
                   const token = getAccessToken();
                   const headers: Record<string, string> = {};
                   if (token) headers['Authorization'] = `Bearer ${token}`;
-                  const res = await fetch(`/api/v1/invoices/${extractedData.id}/excel`, { headers });
+                  const res = await fetch(resolveApiUrl(`/api/v1/invoices/${extractedData.id}/excel`), { headers });
                   if (!res.ok) {
                     const body = await res.json().catch(() => ({}));
                     throw new Error(body.detail || 'Failed to download Excel workbook.');
