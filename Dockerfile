@@ -22,7 +22,7 @@ WORKDIR /app
 COPY package.json ./
 COPY --from=node-ocr /app/node_modules /app/node_modules
 
-# Install Python backend dependencies (includes psycopg2-binary and pi-heif)
+# Install Python backend dependencies (includes psycopg[binary] and pi-heif)
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 

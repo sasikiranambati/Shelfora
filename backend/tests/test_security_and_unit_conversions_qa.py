@@ -568,3 +568,18 @@ def test_production_vs_development_cors_and_swagger_hardening():
     assert dev_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
     dev_regex_cors = dev_client.get("/api/v1/health", headers={"Origin": "http://127.0.0.1:4173"})
     assert dev_regex_cors.headers.get("access-control-allow-origin") == "http://127.0.0.1:4173"
+
+
+def test_postgresql_sqlalchemy_engine_uses_installed_psycopg_driver():
+    prod = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="P" * 48,
+        DATABASE_URL="postgres://shelfora_user:StrongPass!42@dpg-1.render.com/shelfora",
+        _env_file=None,
+    )
+    pg_engine = create_engine(prod.SQLALCHEMY_DATABASE_URI)
+    try:
+        assert pg_engine.dialect.name == "postgresql"
+        assert pg_engine.dialect.driver == "psycopg"
+    finally:
+        pg_engine.dispose()
