@@ -31,6 +31,7 @@ function emitQueueChanged(): void {
 // ---------------------------------------------------------------------------
 
 export function getQueuedSales(userId?: string): QueuedSale[] {
+  if (typeof localStorage === 'undefined') return [];
   try {
     const key = getSalesQueueKey(userId);
     const raw = localStorage.getItem(key);
@@ -45,6 +46,7 @@ export function getQueuedSales(userId?: string): QueuedSale[] {
 }
 
 function saveQueuedSales(queue: QueuedSale[], userId?: string): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     const key = getSalesQueueKey(userId);
     localStorage.setItem(key, JSON.stringify(queue));
@@ -107,6 +109,7 @@ export function removeQueuedSale(id: string, userId?: string): void {
 // ---------------------------------------------------------------------------
 
 export function getQueuedInventory(userId?: string): QueuedInventoryMutation[] {
+  if (typeof localStorage === 'undefined') return [];
   try {
     const key = getInventoryQueueKey(userId);
     const raw = localStorage.getItem(key);
@@ -121,6 +124,7 @@ export function getQueuedInventory(userId?: string): QueuedInventoryMutation[] {
 }
 
 function saveQueuedInventory(queue: QueuedInventoryMutation[], userId?: string): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     const key = getInventoryQueueKey(userId);
     localStorage.setItem(key, JSON.stringify(queue));
@@ -193,6 +197,7 @@ export function removeQueuedInventory(id: string, userId?: string): void {
  * Purge corrupted or unrecoverable queues if necessary.
  */
 export function clearAllQueues(userId?: string): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     localStorage.removeItem(getSalesQueueKey(userId));
     localStorage.removeItem(getInventoryQueueKey(userId));

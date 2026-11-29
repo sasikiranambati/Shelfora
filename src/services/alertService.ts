@@ -227,7 +227,7 @@ export async function getAlerts(options?: AlertFilterOptions): Promise<Alert[]> 
         is_read: options?.isRead,
         limit: options?.limit || 50,
       });
-      if (res && res.items && res.items.length > 0) {
+      if (res && Array.isArray(res.items)) {
         return res.items.map(mapBackendNotificationToAlert);
       }
     } catch (apiErr) {
@@ -447,6 +447,37 @@ export function subscribeToAlerts(
   }
 
   const limitCount = options?.limit || 50;
+
+  if (authApi.isAuthenticated()) {
+    let active = true;
+    const refresh = async () => {
+      try {
+        const list = await getAlerts(options);
+        if (active) callback(list.slice(0, limitCount));
+      } catch (err) {
+        console.warn('Backend notification refresh failed:', err);
+      }
+    };
+    void refresh();
+    const handler = () => {
+      void refresh();
+    };
+    const intervalId = typeof window !== 'undefined' ? window.setInterval(handler, 30000) : undefined;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('shoppulse_alerts_changed', handler);
+      window.addEventListener('shelfora_alerts_changed', handler);
+    }
+    return () => {
+      active = false;
+      if (intervalId !== undefined && typeof window !== 'undefined') {
+        window.clearInterval(intervalId);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('shoppulse_alerts_changed', handler);
+        window.removeEventListener('shelfora_alerts_changed', handler);
+      }
+    };
+  }
 
   if (isDemoMode()) {
     // Deliver initial alerts

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { PageRoute } from '../types';
 import { useAlerts } from '../hooks/useAlerts';
+import { useOptionalLanguage } from '../i18n/LanguageContext';
 
 interface NotificationsPanelProps {
   isOpen: boolean;
@@ -20,17 +21,20 @@ interface NotificationsPanelProps {
   triggerRef?: React.RefObject<HTMLButtonElement | null>;
 }
 
-function formatAlertTime(isoString: string): string {
+function formatAlertTime(
+  isoString: string,
+  t: (key: string, params?: Record<string, string | number>) => string
+): string {
   try {
     const diffMs = Date.now() - new Date(isoString).getTime();
     const diffMins = Math.floor(diffMs / 60000);
-    if (diffMins < 1) return 'Just now';
-    if (diffMins < 60) return `${diffMins}m ago`;
+    if (diffMins < 1) return t('notifications.justNow');
+    if (diffMins < 60) return t('notifications.minsAgo', { count: diffMins });
     const diffHours = Math.floor(diffMins / 60);
-    if (diffHours < 24) return `${diffHours}h ago`;
-    return `${Math.floor(diffHours / 24)}d ago`;
+    if (diffHours < 24) return t('notifications.hoursAgo', { count: diffHours });
+    return t('notifications.daysAgo', { count: Math.floor(diffHours / 24) });
   } catch {
-    return 'Recently';
+    return t('notifications.recently');
   }
 }
 
@@ -40,6 +44,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
   setActivePage,
   triggerRef,
 }) => {
+  const { t } = useOptionalLanguage();
   const [readFilter, setReadFilter] = useState<'unread' | 'all'>('unread');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'inventory' | 'sales' | 'system'>('all');
   const panelRef = useRef<HTMLDivElement>(null);
@@ -109,7 +114,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
         ref={panelRef}
         id="notifications-panel" 
         role="region" 
-        aria-label="Notifications" 
+        aria-label={t('notifications.title')} 
         className="fixed inset-x-2.5 top-15 sm:inset-x-auto sm:right-0 sm:top-12 w-auto sm:w-[420px] max-w-[calc(100vw-1.25rem)] bg-white rounded-2xl border border-[#DDE9DF] shadow-2xl p-4 z-50 animate-fade-in max-h-[80vh] sm:max-h-[520px] flex flex-col font-sans"
       >
         {/* Header */}
@@ -119,9 +124,13 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               <Bell className="w-4 h-4 text-[#23866A]" />
             </div>
             <div>
-              <h3 className="font-extrabold text-[#153D32] text-sm">Notifications</h3>
+              <h3 className="font-extrabold text-[#153D32] text-sm">{t('notifications.title')}</h3>
               <p className="text-[11px] text-[#5E6C64]">
-                {unreadCount > 0 ? `${unreadCount} unread alert${unreadCount > 1 ? 's' : ''}` : 'All caught up'}
+                {unreadCount === 1
+                  ? t('notifications.unreadOne')
+                  : unreadCount > 1
+                  ? t('notifications.unreadMany', { count: unreadCount })
+                  : t('notifications.allCaughtUp')}
               </p>
             </div>
           </div>
@@ -132,13 +141,13 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                 onClick={() => markAllAsRead()}
                 className="text-[11px] font-bold text-[#23866A] hover:underline cursor-pointer bg-[#E7F3EE] px-2 py-0.5 rounded-md"
               >
-                Mark all read
+                {t('notifications.markAllRead')}
               </button>
             )}
             <button 
               type="button"
               onClick={onClose}
-              aria-label="Close notifications"
+              aria-label={t('notifications.closePanel')}
               className="text-[#5E6C64] hover:text-[#252D29] hover:bg-[#FAF8F2] p-1 rounded-lg cursor-pointer transition-colors"
             >
               <X className="w-4 h-4" />
@@ -159,7 +168,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                   : 'text-[#5E6C64] hover:text-[#252D29]'
               }`}
             >
-              Unread ({unreadCount})
+              {t('notifications.unreadFilter', { count: unreadCount })}
             </button>
             <button
               type="button"
@@ -170,24 +179,29 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                   : 'text-[#5E6C64] hover:text-[#252D29]'
               }`}
             >
-              All ({alerts.length})
+              {t('notifications.allFilter', { count: alerts.length })}
             </button>
           </div>
 
           {/* Categories */}
           <div className="flex items-center gap-1">
-            {(['all', 'inventory', 'sales', 'system'] as const).map((cat) => (
+            {([
+              { id: 'all', key: 'notifications.catAll' },
+              { id: 'inventory', key: 'notifications.catInventory' },
+              { id: 'sales', key: 'notifications.catSales' },
+              { id: 'system', key: 'notifications.catSystem' },
+            ] as const).map((cat) => (
               <button
-                key={cat}
+                key={cat.id}
                 type="button"
-                onClick={() => setCategoryFilter(cat)}
+                onClick={() => setCategoryFilter(cat.id)}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider cursor-pointer transition-colors ${
-                  categoryFilter === cat
+                  categoryFilter === cat.id
                     ? 'bg-[#23866A] text-white'
                     : 'text-[#5E6C64] hover:bg-[#FAF8F2]'
                 }`}
               >
-                {cat}
+                {t(cat.key)}
               </button>
             ))}
           </div>
@@ -199,7 +213,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
             const isResolved = Boolean(alertItem.resolvedAt);
             const isCritical = alertItem.priority === 'critical' || alertItem.type === 'OUT_OF_STOCK';
             const isHigh = alertItem.priority === 'high' || alertItem.type === 'LOW_STOCK';
-            const timeAgo = formatAlertTime(alertItem.createdAt);
+            const timeAgo = formatAlertTime(alertItem.createdAt, t);
 
             return (
               <div
@@ -262,15 +276,15 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0 ml-2">
                     {isResolved ? (
                       <span className="px-1.5 py-0.5 rounded-full bg-[#E7F3EE] text-[#153D32] text-[9px] font-extrabold uppercase">
-                        Resolved
+                        {t('notifications.resolved')}
                       </span>
                     ) : isCritical ? (
                       <span className="px-1.5 py-0.5 rounded-full bg-[#FDF1EF] text-[#EF806D] text-[9px] font-extrabold uppercase border border-[#EF806D]/30">
-                        Critical
+                        {t('notifications.critical')}
                       </span>
                     ) : isHigh ? (
                       <span className="px-1.5 py-0.5 rounded-full bg-[#FEF9EB] text-[#A07828] text-[9px] font-extrabold uppercase border border-[#D6AE62]/30">
-                        High
+                        {t('notifications.high')}
                       </span>
                     ) : null}
 
@@ -281,8 +295,8 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                           e.stopPropagation();
                           markAsRead(alertItem.id);
                         }}
-                        title="Mark as read"
-                        aria-label="Mark notification as read"
+                        title={t('notifications.markAsRead')}
+                        aria-label={t('notifications.markNotificationRead')}
                         className="p-1 rounded-md bg-white hover:bg-[#FAF8F2] text-[#23866A] border border-[#DDE9DF] transition-all cursor-pointer flex items-center gap-1 text-[10px] font-bold"
                       >
                         <Check className="w-3 h-3 text-[#23866A]" />
@@ -295,8 +309,8 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                         e.stopPropagation();
                         deleteAlert(alertItem.id);
                       }}
-                      title="Delete alert"
-                      aria-label="Delete notification"
+                      title={t('notifications.deleteAlert')}
+                      aria-label={t('notifications.deleteNotification')}
                       className="p-1 rounded-md bg-white hover:bg-[#FDF1EF] text-[#5E6C64] hover:text-[#EF806D] border border-[#DDE9DF] transition-all cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -320,9 +334,9 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               <div className="w-10 h-10 rounded-full bg-[#E7F3EE] flex items-center justify-center text-[#23866A] mx-auto">
                 <CheckCircle2 className="w-5 h-5 text-[#23866A]" />
               </div>
-              <p className="font-extrabold text-[#153D32] text-xs">All caught up!</p>
+              <p className="font-extrabold text-[#153D32] text-xs">{t('notifications.allCaughtUpExclaim')}</p>
               <p className="text-[11px] text-[#5E6C64]">
-                {readFilter === 'unread' ? 'No unread notifications in this category.' : 'No notifications recorded yet.'}
+                {readFilter === 'unread' ? t('notifications.emptyUnread') : t('notifications.emptyAll')}
               </p>
             </div>
           )}

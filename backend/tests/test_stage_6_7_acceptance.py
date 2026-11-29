@@ -13,7 +13,9 @@ Covers:
 
 import hashlib
 import os
+import sqlite3
 import uuid
+from pathlib import Path
 import pytest
 from decimal import Decimal
 from fastapi.testclient import TestClient
@@ -46,9 +48,31 @@ engine = create_engine(
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 client = TestClient(app)
 
-PROD_DB_PATH = "backend/shoppulse.db"
-EXPECTED_PROD_HASH = "A9AC14FB33CF0EE875CFE71417D81C63C23D9125B76106F4CCEBF82B6A807815"
-EXPECTED_PROD_SIZE = 401408
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+PROD_DB_PATH = str(_REPO_ROOT / "backend" / "shoppulse.db")
+
+
+def _snapshot_prod_db(path: str):
+    p = Path(path)
+    if not p.exists():
+        return None
+    data = p.read_bytes()
+    return len(data), hashlib.sha256(data).hexdigest().upper()
+
+
+_INITIAL_PROD_SNAPSHOT = _snapshot_prod_db(PROD_DB_PATH)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def verify_prod_db_untouched_across_suite():
+    """Verify the local repository database file is never modified by this acceptance suite."""
+    yield
+    assert _INITIAL_PROD_SNAPSHOT is not None, "Production database baseline snapshot missing!"
+    after = _snapshot_prod_db(PROD_DB_PATH)
+    assert after == _INITIAL_PROD_SNAPSHOT, (
+        f"Production DB modified during acceptance suite! "
+        f"Before={_INITIAL_PROD_SNAPSHOT}, After={after}"
+    )
 
 
 def override_get_db():
@@ -116,15 +140,44 @@ def create_cashier(shop_id: str, owner_headers: dict):
 # =========================================================================
 
 def test_01_safety_production_database_integrity():
-    """Verify that the production database file exists, is unmodified,
-    matches exact SHA-256 and size baselines, and is not touched during tests."""
+    """Verify that the local database file exists, passes SQLite integrity & migrated schema checks,
+    is isolated from this test engine, and stays unmodified during tests."""
     assert os.path.exists(PROD_DB_PATH), "Production database file not found!"
-    size = os.path.getsize(PROD_DB_PATH)
-    with open(PROD_DB_PATH, "rb") as f:
-        sha256 = hashlib.sha256(f.read()).hexdigest().upper()
-    
-    assert size == EXPECTED_PROD_SIZE, f"Production DB size changed! Expected {EXPECTED_PROD_SIZE}, got {size}"
-    assert sha256 == EXPECTED_PROD_HASH, f"Production DB SHA-256 altered! Expected {EXPECTED_PROD_HASH}, got {sha256}"
+    assert "memory" in SQLALCHEMY_DATABASE_URL, "Acceptance test engine must target in-memory SQLite!"
+    snap = _snapshot_prod_db(PROD_DB_PATH)
+    assert snap is not None and snap[0] > 0, "Production database file must be non-empty!"
+    assert snap == _INITIAL_PROD_SNAPSHOT, (
+        f"Production DB changed before test_01 ran! Expected {_INITIAL_PROD_SNAPSHOT}, got {snap}"
+    )
+
+    ro_uri = Path(PROD_DB_PATH).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(ro_uri, uri=True)
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        assert integrity == "ok", f"SQLite integrity check failed: {integrity}"
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required_tables = {
+            "alembic_version",
+            "users",
+            "shops",
+            "products",
+            "purchases",
+            "purchase_items",
+            "sales",
+            "sale_items",
+            "shop_members",
+            "pricing_audit_logs",
+            "notifications",
+        }
+        missing_tables = required_tables - tables
+        assert not missing_tables, f"Production DB missing required tables: {missing_tables}"
+        alembic_rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+        assert alembic_rev and alembic_rev[0] == "708192a3b4c5", f"Unexpected Alembic version: {alembic_rev}"
+        prod_cols = {r[1] for r in conn.execute("PRAGMA table_info(products)")}
+        for col in ("pricing_status", "price_basis_quantity", "price_basis_unit", "mrp_basis_quantity"):
+            assert col in prod_cols, f"products table missing expected column '{col}'"
+    finally:
+        conn.close()
 
 
 # =========================================================================

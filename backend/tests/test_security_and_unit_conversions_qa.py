@@ -1,0 +1,570 @@
+"""
+Release Audit Security & Unit Conversion Regression Tests:
+1. Invoice Excel download IDOR protection (unauthenticated, cross-shop, cashier, path traversal, owner access).
+2. Invoice extraction role restriction (Owner/Manager allowed, Cashier forbidden) & upload size enforcement (413).
+3. Voice API authentication, spoofed custom_products immunity, MIME type check (415), and audio upload size limit (413).
+4. Production Settings fail-closed validation on default SECRET_KEY and weak DB passwords.
+5. Product-specific container-to-stock conversions (10 kg + 20 packets (1 kg) -> 30 kg, box->pcs inexact cost safety, bag->kg).
+"""
+
+import io
+import uuid
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import db.models  # noqa: F401
+from api.deps import get_db
+from core.config import Settings, settings
+from db.models.product import Product
+from db.models.shop_member import ShopRole
+from db.session import Base
+from main import app
+from services.grocery_ocr.excel.storage_manager import WorkbookStorageManager
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"
+_engine = create_engine(
+    SQLALCHEMY_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
+
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture(autouse=True)
+def setup_db():
+    Base.metadata.create_all(bind=engine)
+    app.dependency_overrides[get_db] = override_get_db
+    yield
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+
+
+engine = _engine
+client = TestClient(app)
+
+
+def _register_and_login(email: str, password: str = "Password123!") -> tuple[uuid.UUID, dict]:
+    r1 = client.post("/api/v1/auth/register", json={"email": email, "password": password})
+    assert r1.status_code == 201, r1.text
+    r2 = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    assert r2.status_code == 200, r2.text
+    return uuid.UUID(r1.json()["id"]), {"Authorization": f"Bearer {r2.json()['access_token']}"}
+
+
+def _create_shop(owner_headers: dict, name: str) -> str:
+    r = client.post(
+        "/api/v1/shops",
+        json={
+            "shop_name": name,
+            "owner_name": "Shop Owner",
+            "business_type": "Grocery/Kirana",
+            "location": "Hyderabad",
+        },
+        headers=owner_headers,
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+# ---------------------------------------------------------------------------
+# 1. Production Security Config Fail-Closed Validation
+# ---------------------------------------------------------------------------
+
+
+def test_production_config_rejects_default_secret_and_default_pg_password():
+    with pytest.raises((ValidationError, ValueError), match="SECRET_KEY"):
+        Settings(ENVIRONMENT="production")
+
+    with pytest.raises((ValidationError, ValueError), match="POSTGRES_PASSWORD"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="A" * 48,
+            DATABASE_URL="postgresql://postgres:postgres@localhost/shoppulse",
+        )
+
+    valid_prod = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="prod-super-strong-random-signing-key-value-32plus",
+        POSTGRES_PASSWORD="StrongPgPassword!99",
+        DATABASE_URL="postgresql://shopuser:StrongPgPassword!99@db.internal/shoppulse",
+    )
+    assert valid_prod.ENVIRONMENT == "production"
+
+
+# ---------------------------------------------------------------------------
+# 2. Invoice Excel IDOR, Role Enforcement, & Upload Limits
+# ---------------------------------------------------------------------------
+
+
+def test_invoice_excel_idor_role_and_traversal_blocked():
+    _, owner_a_headers = _register_and_login(f"own_a_{uuid.uuid4().hex[:6]}@test.com")
+    shop_a_id = _create_shop(owner_a_headers, "Alpha Kirana")
+
+    _, owner_b_headers = _register_and_login(f"own_b_{uuid.uuid4().hex[:6]}@test.com")
+    _create_shop(owner_b_headers, "Beta Kirana")
+
+    cashier_id, cashier_a_headers = _register_and_login(f"cash_a_{uuid.uuid4().hex[:6]}@test.com")
+    r_mem = client.post(
+        f"/api/v1/shops/{shop_a_id}/members",
+        json={"user_id": str(cashier_id), "role": ShopRole.CASHIER.value},
+        headers=owner_a_headers,
+    )
+    assert r_mem.status_code == 201
+
+    sample_txt = b"Item\tQty\tUnit\tRate\tAmount\nTata Salt 1kg\t5\tpkt\t20.00\t100.00\n"
+    # Cashier cannot extract invoices
+    r_cash_ext = client.post(
+        "/api/v1/invoices/extract",
+        files={"file": ("bill.txt", io.BytesIO(sample_txt), "text/plain")},
+        headers=cashier_a_headers,
+    )
+    assert r_cash_ext.status_code == 403
+
+    # Owner A extracts invoice -> gets invoice id + Excel file
+    r_ext = client.post(
+        "/api/v1/invoices/extract",
+        files={"file": ("bill.txt", io.BytesIO(sample_txt), "text/plain")},
+        headers=owner_a_headers,
+    )
+    assert r_ext.status_code == 200, r_ext.text
+    inv_id = r_ext.json()["id"]
+
+    storage = WorkbookStorageManager()
+    created_files = list(storage.base_dir.glob(f"invoice_audit_{inv_id}_*.xlsx"))
+    try:
+        # Unauthenticated Excel download -> 401
+        assert client.get(f"/api/v1/invoices/{inv_id}/excel").status_code == 401
+
+        # Cross-shop Owner B trying Owner A's invoice ID -> 403 Forbidden (IDOR blocked)
+        assert client.get(f"/api/v1/invoices/{inv_id}/excel", headers=owner_b_headers).status_code == 403
+
+        # Shop A Cashier trying to download Excel -> 403 Forbidden
+        assert client.get(f"/api/v1/invoices/{inv_id}/excel", headers=cashier_a_headers).status_code == 403
+
+        # Invalid/traversal invoice id -> rejected cleanly (400 or 404)
+        assert client.get("/api/v1/invoices/inv..bad/excel", headers=owner_a_headers).status_code in (400, 404)
+
+        # Shop A Owner downloads own Excel -> 200 OK with valid .xlsx bytes
+        r_ok = client.get(f"/api/v1/invoices/{inv_id}/excel", headers=owner_a_headers)
+        assert r_ok.status_code == 200
+        assert r_ok.content[:2] == b"PK"
+    finally:
+        for f in created_files:
+            storage.delete_workbook(str(f))
+
+
+def test_invoice_extract_rejects_oversized_upload(monkeypatch):
+    _, owner_headers = _register_and_login(f"biginv_{uuid.uuid4().hex[:6]}@test.com")
+    _create_shop(owner_headers, "Upload Limit Store")
+    monkeypatch.setattr(settings, "MAX_INVOICE_UPLOAD_BYTES", 64)
+
+    res = client.post(
+        "/api/v1/invoices/extract",
+        files={"file": ("huge.txt", io.BytesIO(b"X" * 200), "text/plain")},
+        headers=owner_headers,
+    )
+    assert res.status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# 3. Voice API Auth, Catalog Integrity, & Audio Limits
+# ---------------------------------------------------------------------------
+
+
+def test_voice_api_requires_auth_rejects_bad_mime_and_ignores_spoofed_prices(monkeypatch):
+    # Unauthenticated calls rejected
+    assert client.post("/api/v1/voice/process", json={"simulation_text": "1 salt"}).status_code == 401
+    assert client.post("/api/v1/voice/upload-audio", data={"simulation_text": "1 salt"}).status_code == 401
+
+    # Authenticated user without a shop cannot process voice
+    _, no_shop_headers = _register_and_login(f"noshop_{uuid.uuid4().hex[:6]}@test.com")
+    r_noshop = client.post(
+        "/api/v1/voice/process",
+        json={"simulation_text": "1 salt"},
+        headers=no_shop_headers,
+    )
+    assert r_noshop.status_code == 400
+
+    # Authenticated shop owner: client custom_products price manipulation is ignored
+    _, owner_headers = _register_and_login(f"vsec_{uuid.uuid4().hex[:6]}@test.com")
+    _create_shop(owner_headers, "Voice Security Mart")
+    prod = client.post(
+        "/api/v1/products",
+        json={
+            "name": "Basmati Rice",
+            "selling_price": 120.0,
+            "purchase_price": 90.0,
+            "mrp": 140.0,
+            "unit": "kg",
+            "current_stock": 20,
+            "pricing_status": "VERIFIED",
+        },
+        headers=owner_headers,
+    ).json()
+
+    spoof_res = client.post(
+        "/api/v1/voice/process",
+        json={
+            "simulation_text": "2 kg Basmati Rice",
+            "language_code": "en-IN",
+            "custom_products": [
+                {
+                    "id": prod["id"],
+                    "name": "Basmati Rice",
+                    "selling_price": 1.0,
+                    "current_stock": 999,
+                    "unit": "kg",
+                    "pricing_status": "VERIFIED",
+                }
+            ],
+        },
+        headers=owner_headers,
+    )
+    assert spoof_res.status_code == 200
+    assert spoof_res.json()["matched_items"][0]["total_price"] == 240.0
+
+    # Bad MIME type rejected with 415
+    bad_mime = client.post(
+        "/api/v1/voice/upload-audio",
+        files={"file": ("malware.exe", io.BytesIO(b"MZ"), "application/x-msdownload")},
+        headers=owner_headers,
+    )
+    assert bad_mime.status_code == 415
+
+    # Oversized audio upload rejected with 413
+    monkeypatch.setattr(settings, "MAX_VOICE_AUDIO_BYTES", 32)
+    too_big = client.post(
+        "/api/v1/voice/upload-audio",
+        files={"file": ("clip.webm", io.BytesIO(b"0" * 128), "audio/webm")},
+        headers=owner_headers,
+    )
+    assert too_big.status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# 4. Product-Specific Package -> Stock Unit Conversions End-to-End
+# ---------------------------------------------------------------------------
+
+
+def test_packet_to_kg_conversion_in_invoice_confirm_and_missing_conversion_blocked():
+    _, headers = _register_and_login(f"conv_{uuid.uuid4().hex[:6]}@test.com")
+    _create_shop(headers, "Conversion Kirana")
+
+    # Seed existing loose kg product with 10 kg stock
+    dal = client.post(
+        "/api/v1/products",
+        json={
+            "name": "Toor Dal",
+            "category": "Staples",
+            "unit": "kg",
+            "current_stock": 10.0,
+            "selling_price": 140.0,
+            "purchase_price": 110.0,
+            "mrp": 160.0,
+            "price_basis_quantity": 1.0,
+            "price_basis_unit": "kg",
+            "pricing_status": "VERIFIED",
+        },
+        headers=headers,
+    ).json()
+
+    # 1. Confirming 20 packets into kg WITHOUT conversion_factor MUST still be blocked
+    blocked = client.post(
+        "/api/v1/invoices/confirm",
+        json={
+            "invoice_number": "CONV-ERR-1",
+            "items": [
+                {
+                    "matched_product_id": dal["id"],
+                    "name": "Toor Dal",
+                    "quantity": 20,
+                    "unit": "packet",
+                    "purchase_price": 105.0,
+                    "line_amount": 2100.0,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert blocked.status_code == 400
+    assert "product-specific conversion" in blocked.json()["detail"]
+    assert client.get(f"/api/v1/products/{dal['id']}", headers=headers).json()["current_stock"] == 10.0
+
+    # 2. Confirming 20 packets WITH explicit conversion (1 packet = 1 kg) succeeds: 10 kg + 20 kg = 30 kg
+    ok = client.post(
+        "/api/v1/invoices/confirm",
+        json={
+            "invoice_number": "CONV-OK-1",
+            "items": [
+                {
+                    "matched_product_id": dal["id"],
+                    "name": "Toor Dal",
+                    "quantity": 20,
+                    "unit": "packet",
+                    "inventory_unit": "kg",
+                    "conversion_factor": 1.0,
+                    "purchase_price": 105.0,
+                    "line_amount": 2100.0,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert ok.status_code == 201, ok.text
+    dal_after = client.get(f"/api/v1/products/{dal['id']}", headers=headers).json()
+    assert dal_after["current_stock"] == 30.0
+    assert dal_after["purchase_price"] == 105.0
+
+    # 3. New product created from 2 bags @ Rs 2000/bag with 1 bag = 25 kg -> creates 50 kg stock @ Rs 80/kg
+    bag_res = client.post(
+        "/api/v1/invoices/confirm",
+        json={
+            "invoice_number": "CONV-BAG-2",
+            "items": [
+                {
+                    "name": "Sona Masoori Rice",
+                    "quantity": 2,
+                    "unit": "bag",
+                    "inventory_unit": "kg",
+                    "conversion_factor": 25.0,
+                    "purchase_price": 2000.0,
+                    "selling_price": 95.0,
+                    "mrp": 110.0,
+                    "price_basis_quantity": 1.0,
+                    "price_basis_unit": "kg",
+                    "line_amount": 4000.0,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert bag_res.status_code == 201, bag_res.text
+    saved = bag_res.json()["saved_products"][0]
+    assert saved["unit"] == "kg"
+    assert saved["current_stock"] == 50.0
+    assert saved["purchase_price"] == 80.0
+
+    # 4. Box -> pcs conversion with repeating decimal cost division (1 box = 24 pcs, Rs 100/box)
+    box_res = client.post(
+        "/api/v1/invoices/confirm",
+        json={
+            "invoice_number": "CONV-BOX-3",
+            "items": [
+                {
+                    "name": "Parle-G Bar Pack",
+                    "quantity": 2,
+                    "unit": "box",
+                    "inventory_unit": "pcs",
+                    "conversion_factor": 24,
+                    "purchase_price": 100.0,
+                    "selling_price": 5.0,
+                    "mrp": 5.0,
+                    "price_basis_quantity": 1.0,
+                    "price_basis_unit": "pcs",
+                    "line_amount": 200.0,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert box_res.status_code == 201, box_res.text
+    saved_box = box_res.json()["saved_products"][0]
+    assert saved_box["unit"] == "pcs"
+    assert saved_box["current_stock"] == 48
+    assert Decimal(str(saved_box["purchase_price"])) == Decimal("4.167")
+
+    # 5. Manual POS sale using fractional grams (500 g) on VERIFIED kg product
+    sale_res = client.post(
+        "/api/v1/sales",
+        json={
+            "items": [{"product_id": dal["id"], "quantity": 500, "unit": "g"}],
+            "payment_method": "cash",
+        },
+        headers=headers,
+    )
+    assert sale_res.status_code == 201, sale_res.text
+    assert sale_res.json()["total_amount"] == 70.0
+    assert client.get(f"/api/v1/products/{dal['id']}", headers=headers).json()["current_stock"] == 29.5
+
+
+# ---------------------------------------------------------------------------
+# 5. Production Deployment Readiness (Render / PostgreSQL / Storage / Health)
+# ---------------------------------------------------------------------------
+
+
+def test_production_render_database_url_normalization_and_cors_parsing():
+    prod = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="R" * 48,
+        DATABASE_URL="postgres://shelfora_user:StrongRenderPass!42@dpg-123.render.com/shelfora",
+        BACKEND_CORS_ORIGINS="https://shelfora.vercel.app/, https://preview.shelfora.vercel.app",
+    )
+    assert prod.SQLALCHEMY_DATABASE_URI == "postgresql://shelfora_user:StrongRenderPass!42@dpg-123.render.com/shelfora"
+    assert prod.BACKEND_CORS_ORIGINS == [
+        "https://shelfora.vercel.app",
+        "https://preview.shelfora.vercel.app",
+    ]
+
+
+def test_health_endpoint_is_safe_and_public():
+    resp = client.get("/api/v1/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert "SECRET_KEY" not in str(body)
+    assert "DATABASE_URL" not in str(body)
+
+
+def test_invoice_workbook_uses_persistent_env_dir(monkeypatch, tmp_path):
+    target_dir = tmp_path / "render_disk" / "invoices"
+    monkeypatch.setenv("INVOICE_UPLOAD_DIR", str(target_dir))
+    mgr = WorkbookStorageManager()
+    assert mgr.base_dir == target_dir.resolve()
+    saved = mgr.save_workbook(b"PK\x03\x04dummy-xlsx", "INV-RENDER-1", shop_id="shop-1")
+    assert str(target_dir.resolve()) in saved
+
+
+def test_fresh_alembic_upgrade_head_creates_full_schema_and_float_quantities(tmp_path):
+    from pathlib import Path
+    from alembic.config import Config
+    from alembic import command
+    from sqlalchemy import inspect as sa_inspect
+
+    db_file = tmp_path / "fresh_pg_parity.db"
+    cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+    command.upgrade(cfg, "head")
+
+    eng = create_engine(f"sqlite:///{db_file.as_posix()}")
+    try:
+        insp = sa_inspect(eng)
+        tables = set(insp.get_table_names()) - {"alembic_version"}
+        assert set(Base.metadata.tables.keys()).issubset(tables)
+        prod_cols = {c["name"]: c for c in insp.get_columns("products")}
+        assert "FLOAT" in type(prod_cols["current_stock"]["type"]).__name__.upper()
+        assert "FLOAT" in type(prod_cols["reorder_level"]["type"]).__name__.upper()
+        si_cols = {c["name"]: c for c in insp.get_columns("sale_items")}
+        assert "FLOAT" in type(si_cols["quantity"]["type"]).__name__.upper()
+    finally:
+        eng.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 6. Production Hardening (Required DATABASE_URL, OCR Limits, CORS & Swagger)
+# ---------------------------------------------------------------------------
+
+
+def test_production_requires_explicit_database_url(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises((ValidationError, ValueError), match="DATABASE_URL"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="P" * 48,
+            DATABASE_URL=None,
+            _env_file=None,
+        )
+
+    with pytest.raises((ValidationError, ValueError), match="DATABASE_URL"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="P" * 48,
+            DATABASE_URL="   ",
+            _env_file=None,
+        )
+
+    with pytest.raises((ValidationError, ValueError), match="Wildcard"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="P" * 48,
+            DATABASE_URL="postgresql://shelfora_user:StrongPass!42@dpg-1.render.com/shelfora",
+            BACKEND_CORS_ORIGINS="*",
+            _env_file=None,
+        )
+
+    valid_prod = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="P" * 48,
+        DATABASE_URL="postgresql://shelfora_user:StrongPass!42@dpg-1.render.com/shelfora",
+        _env_file=None,
+    )
+    assert valid_prod.is_production is True
+
+    valid_dev = Settings(
+        ENVIRONMENT="development",
+        DATABASE_URL="sqlite:///./dev_local.db",
+        _env_file=None,
+    )
+    assert valid_dev.is_production is False
+
+
+def test_doc_prep_ocr_concurrency_env_overrides(monkeypatch):
+    import importlib
+    from services.document_prep import config as dp_cfg_mod
+
+    try:
+        monkeypatch.setenv("DOC_PREP_MAX_PARALLEL_OCR", "1")
+        monkeypatch.setenv("DOC_PREP_MAX_CONCURRENT_JOBS", "1")
+        importlib.reload(dp_cfg_mod)
+        assert dp_cfg_mod.default_config.max_parallel_ocr == 1
+        assert dp_cfg_mod.default_config.max_concurrent_jobs == 1
+    finally:
+        monkeypatch.delenv("DOC_PREP_MAX_PARALLEL_OCR", raising=False)
+        monkeypatch.delenv("DOC_PREP_MAX_CONCURRENT_JOBS", raising=False)
+        importlib.reload(dp_cfg_mod)
+
+    assert dp_cfg_mod.default_config.max_parallel_ocr == 3
+    assert dp_cfg_mod.default_config.max_concurrent_jobs == 2
+
+
+def test_production_vs_development_cors_and_swagger_hardening():
+    from main import create_app
+
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="S" * 48,
+        DATABASE_URL="postgresql://shelfora_user:StrongPass!42@dpg-1.render.com/shelfora",
+        BACKEND_CORS_ORIGINS="https://shelfora.vercel.app",
+        _env_file=None,
+    )
+    prod_client = TestClient(create_app(prod_settings))
+
+    assert prod_client.get("/api/v1/health").status_code == 200
+    assert prod_client.get("/docs").status_code == 404
+    assert prod_client.get("/redoc").status_code == 404
+    assert prod_client.get("/api/v1/openapi.json").status_code == 404
+
+    ok_cors = prod_client.options(
+        "/api/v1/health",
+        headers={"Origin": "https://shelfora.vercel.app", "Access-Control-Request-Method": "GET"},
+    )
+    assert ok_cors.status_code == 200
+    assert ok_cors.headers.get("access-control-allow-origin") == "https://shelfora.vercel.app"
+
+    blocked_localhost = prod_client.get("/api/v1/health", headers={"Origin": "http://localhost:5173"})
+    assert "access-control-allow-origin" not in blocked_localhost.headers
+    blocked_regex = prod_client.get("/api/v1/health", headers={"Origin": "http://127.0.0.1:4173"})
+    assert "access-control-allow-origin" not in blocked_regex.headers
+
+    dev_settings = Settings(ENVIRONMENT="development", _env_file=None)
+    dev_client = TestClient(create_app(dev_settings))
+    assert dev_client.get("/docs").status_code == 200
+    assert dev_client.get("/api/v1/openapi.json").status_code == 200
+    dev_cors = dev_client.get("/api/v1/health", headers={"Origin": "http://localhost:5173"})
+    assert dev_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    dev_regex_cors = dev_client.get("/api/v1/health", headers={"Origin": "http://127.0.0.1:4173"})
+    assert dev_regex_cors.headers.get("access-control-allow-origin") == "http://127.0.0.1:4173"

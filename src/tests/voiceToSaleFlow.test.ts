@@ -119,6 +119,7 @@ describe('Voice-to-Bill to Sales Checkout Flow', () => {
         {
           product_id: matchedProduct!.id,
           quantity: 2,
+          unit: matchedProduct!.unit,
           unit_price: matchedProduct!.sellingPrice ?? matchedProduct!.price
         }
       ],

@@ -289,12 +289,12 @@ export function validateEditPricingBasis(
     mrpBasisUnitError,
     parsed: isValid
       ? {
-          priceBasisQuantity: pbQty,
-          priceBasisUnit: unitIndex?.normalize(pbUnit) ?? pbUnit,
-          mrp: mrpVal,
-          mrpBasisQuantity: mrpVal !== undefined ? mrpQty : pbQty,
-          mrpBasisUnit: mrpVal !== undefined ? (unitIndex?.normalize(mrpUnit) ?? mrpUnit) : (unitIndex?.normalize(pbUnit) ?? pbUnit),
-        }
+        priceBasisQuantity: pbQty,
+        priceBasisUnit: unitIndex?.normalize(pbUnit) ?? pbUnit,
+        mrp: mrpVal,
+        mrpBasisQuantity: mrpVal !== undefined ? mrpQty : pbQty,
+        mrpBasisUnit: mrpVal !== undefined ? (unitIndex?.normalize(mrpUnit) ?? mrpUnit) : (unitIndex?.normalize(pbUnit) ?? pbUnit),
+      }
       : undefined,
   };
 }

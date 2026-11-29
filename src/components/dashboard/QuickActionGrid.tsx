@@ -1,8 +1,8 @@
 import React from 'react';
-import { 
-  ShoppingCart, 
-  PackagePlus, 
-  ScanLine, 
+import {
+  ShoppingCart,
+  PackagePlus,
+  ScanLine,
   Sparkles,
   Zap
 } from 'lucide-react';

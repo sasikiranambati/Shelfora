@@ -188,6 +188,8 @@ class InvoiceConfirmItem(BaseModel):
     price_basis_unit: Optional[str] = Field(None, description="Canonical unit in which purchase price is quoted")
     mrp_basis_quantity: Optional[float] = Field(None, gt=0, description="Reference quantity for which invoice line MRP is quoted (defaults to price_basis_quantity if null)")
     mrp_basis_unit: Optional[str] = Field(None, description="Canonical unit in which invoice line MRP is quoted (defaults to price_basis_unit if null)")
+    inventory_unit: Optional[str] = Field(None, description="Target physical stock unit when converting a package unit (e.g. packet -> kg)")
+    conversion_factor: Optional[float] = Field(None, gt=0, description="Explicit product-specific conversion factor: 1 invoice unit = conversion_factor inventory units")
     update_selling_price: bool = Field(False, description="Explicit confirmation to update retail selling price on existing products")
 
     @model_validator(mode="after")

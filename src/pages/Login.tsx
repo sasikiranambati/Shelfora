@@ -5,6 +5,7 @@ import { PasswordInput } from '../components/PasswordInput';
 import type { PageRoute } from '../types';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useAuth } from '../hooks/useAuth';
+import { isDemoLoginEnabled } from '../services/authService';
 import { ShelforaLogo } from '../components/branding/ShelforaLogo';
 import { readSessionExpiredNotice } from '../utils/posDraftStorage';
 
@@ -32,7 +33,13 @@ export const Login: React.FC<LoginProps> = ({ setActivePage, onLoginSuccess }) =
     return 'dashboard';
   };
 
+  const showDemoShortcut = Boolean(import.meta.env.DEV) && !import.meta.env.PROD && isDemoLoginEnabled();
+
   const handleDemoLogin = async () => {
+    if (!showDemoShortcut) {
+      setError('Demo store login is disabled in production.');
+      return;
+    }
     try {
       setLoading(true);
       setError(null);
@@ -128,7 +135,7 @@ export const Login: React.FC<LoginProps> = ({ setActivePage, onLoginSuccess }) =
               <AlertCircle className="w-4 h-4 shrink-0 text-[#EF806D] mt-0.5" />
               <span>{error}</span>
             </div>
-            {(error.includes('502') || error.includes('Backend') || error.includes('backend') || error.includes('connect')) && (
+            {showDemoShortcut && (error.includes('502') || error.includes('Backend') || error.includes('backend') || error.includes('connect')) && (
               <div className="pt-2 border-t border-[#EF806D]/20 flex items-center justify-between gap-2 flex-wrap">
                 <p className="text-[11px] text-[#EF806D] font-medium">Want to explore right now?</p>
                 <button
@@ -210,17 +217,19 @@ export const Login: React.FC<LoginProps> = ({ setActivePage, onLoginSuccess }) =
             {loading ? (t('common.loading') || 'Logging in...') : t('auth.loginBtn')}
           </Button>
 
-          {/* 1-Click Demo Login Shortcut */}
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={handleDemoLogin}
-              disabled={loading}
-              className="w-full py-2.5 px-3 rounded-xl border border-dashed border-[#23866A]/40 hover:border-[#23866A]/70 bg-[#E7F3EE]/60 hover:bg-[#E7F3EE] text-[#153D32] transition-all text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <span>⚡ Try 1-Click Demo (Gupta Kirana Store)</span>
-            </button>
-          </div>
+          {/* 1-Click Demo Login Shortcut (development only) */}
+          {showDemoShortcut && (
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={handleDemoLogin}
+                disabled={loading}
+                className="w-full py-2.5 px-3 rounded-xl border border-dashed border-[#23866A]/40 hover:border-[#23866A]/70 bg-[#E7F3EE]/60 hover:bg-[#E7F3EE] text-[#153D32] transition-all text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <span>⚡ Try 1-Click Demo (Gupta Kirana Store)</span>
+              </button>
+            </div>
+          )}
         </form>
 
         <div className="mt-8 pt-6 border-t border-[#DDE9DF] text-center">

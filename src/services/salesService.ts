@@ -77,6 +77,7 @@ export async function createSale(
       product_id: item.productId,
       quantity: item.quantity,
       unit_price: item.price ?? item.unitPrice,
+      ...(item.unit ? { unit: item.unit } : {}),
     })),
     payment_method: (input.paymentMethod || 'cash').toLowerCase(),
   });

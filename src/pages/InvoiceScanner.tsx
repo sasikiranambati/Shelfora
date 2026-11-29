@@ -242,7 +242,7 @@ export const InvoiceScanner: React.FC = () => {
         price_basis_unit: defaultBasisUnit,
         mrp_basis_quantity: 1,
         mrp_basis_unit: defaultBasisUnit,
-        inventory_unit: defaultBasisUnit,
+        inventory_unit: rawUnit || defaultBasisUnit,
         conversion_factor: 1,
       };
     });
@@ -332,7 +332,18 @@ export const InvoiceScanner: React.FC = () => {
       const updatedItems = prev.items.map((item) => {
         if (item.id === id) {
           // Recalculates the amount from the paid units when qty or rate changes (free units stay as printed)
-          return applyLineEdit(item, field, value);
+          const updated = applyLineEdit(item, field, value);
+          if (field === 'unit') {
+            const nextUnit = String(value ?? '').trim();
+            const isStaleBasis = (u?: string | null) =>
+              !u || u === item.unit || Boolean(unitIndex && !unitIndex.normalize(u));
+            const nextBasis =
+              updated.selling_type === 'loose' ? detectDefaultBasisUnit(nextUnit, true) : nextUnit;
+            if (isStaleBasis(updated.price_basis_unit)) updated.price_basis_unit = nextBasis;
+            if (isStaleBasis(updated.mrp_basis_unit)) updated.mrp_basis_unit = nextBasis;
+            if (isStaleBasis(updated.inventory_unit)) updated.inventory_unit = nextUnit || nextBasis;
+          }
+          return updated;
         }
         return item;
       });
@@ -529,10 +540,36 @@ export const InvoiceScanner: React.FC = () => {
               ? Math.round(purchasePrice * 1.2 * 100) / 100
               : 0;
 
+          const validBasis = (u?: string | null): string | null => {
+            const cleaned = (u || '').trim();
+            if (!cleaned) return null;
+            if (unitIndex && !unitIndex.normalize(cleaned)) return null;
+            return cleaned;
+          };
           const basisQty = Number(i.price_basis_quantity || 1.0);
-          const basisUnit = (i.price_basis_unit || storageUnit).trim();
+          const basisUnit = validBasis(i.price_basis_unit) || storageUnit;
           const mrpBasisQty = Number(i.mrp_basis_quantity || basisQty);
-          const mrpBasisUnit = (i.mrp_basis_unit || basisUnit).trim();
+          const mrpBasisUnit = validBasis(i.mrp_basis_unit) || basisUnit;
+          const PACKAGE_SOURCE_UNITS = new Set([
+            'packet', 'pkt', 'pkts', 'packets', 'box', 'boxes', 'bag', 'bags',
+            'bottle', 'bottles', 'carton', 'cartons', 'case', 'cases', 'tin', 'tins',
+            'jar', 'jars', 'pouch', 'pouches', 'sachet', 'sachets', 'can', 'cans',
+            'pack', 'packs', 'crate', 'crates', 'sack', 'sacks', 'drum', 'drums',
+            'roll', 'rolls', 'strip', 'strips', 'bundle', 'bundles',
+          ]);
+          const normLineUnit = unitIndex?.normalize(i.unit.trim()) || i.unit.trim();
+          const normInvUnit = i.inventory_unit
+            ? (unitIndex?.normalize(i.inventory_unit.trim()) || i.inventory_unit.trim())
+            : null;
+          const isPackageToStockConversion =
+            isLoose &&
+            PACKAGE_SOURCE_UNITS.has(normLineUnit.toLowerCase()) &&
+            Boolean(normInvUnit && normInvUnit !== normLineUnit);
+          const hasExplicitConversion = Boolean(
+            isPackageToStockConversion &&
+            typeof i.conversion_factor === 'number' &&
+            i.conversion_factor > 0
+          );
 
           return {
             name: i.product_name.trim(),
@@ -542,6 +579,12 @@ export const InvoiceScanner: React.FC = () => {
             quantity: Number(i.quantity),
             // A registered unit (checked above), as printed or as selected by the user
             unit: i.unit.trim(),
+            ...(hasExplicitConversion
+              ? {
+                  inventory_unit: normInvUnit!,
+                  conversion_factor: Number(i.conversion_factor),
+                }
+              : {}),
             purchase_price: purchasePrice,
             selling_price: sellingPrice,
             mrp: typeof i.mrp === 'number' && i.mrp > 0 ? i.mrp : undefined,
@@ -715,16 +758,36 @@ export const InvoiceScanner: React.FC = () => {
               <RotateCcw className="w-3.5 h-3.5 text-[#5E6C64]" />
               Scan Another
             </button>
-            <a
-              href={`/api/v1/invoices/${extractedData.id}/excel`}
-              download
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDE9DF] bg-white hover:bg-[#FAF8F2] text-xs font-semibold text-[#153D32] transition-colors shadow-2xs"
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const token = getAccessToken();
+                  const headers: Record<string, string> = {};
+                  if (token) headers['Authorization'] = `Bearer ${token}`;
+                  const res = await fetch(`/api/v1/invoices/${extractedData.id}/excel`, { headers });
+                  if (!res.ok) {
+                    const body = await res.json().catch(() => ({}));
+                    throw new Error(body.detail || 'Failed to download Excel workbook.');
+                  }
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = `invoice_${extractedData.id}.xlsx`;
+                  document.body.appendChild(link);
+                  link.click();
+                  link.remove();
+                  URL.revokeObjectURL(url);
+                } catch (err: any) {
+                  setError(err?.message || 'Failed to download Excel workbook.');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDE9DF] bg-white hover:bg-[#FAF8F2] text-xs font-semibold text-[#153D32] transition-colors shadow-2xs cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-[#23866A]" />
               Export Excel
-            </a>
+            </button>
           </div>
         )}
       </div>
@@ -1235,12 +1298,13 @@ export const InvoiceScanner: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const defaultLooseUnit = detectDefaultBasisUnit(item.unit || '', true);
                                   handleUpdateItem(item.id, 'selling_type', 'loose');
-                                  if (!item.price_basis_unit) {
-                                    handleUpdateItem(item.id, 'price_basis_unit', item.unit?.toLowerCase().includes('l') ? 'L' : 'kg');
+                                  if (!item.price_basis_unit || item.price_basis_unit === item.unit) {
+                                    handleUpdateItem(item.id, 'price_basis_unit', defaultLooseUnit);
                                   }
-                                  if (!item.inventory_unit) {
-                                    handleUpdateItem(item.id, 'inventory_unit', item.unit?.toLowerCase().includes('l') ? 'L' : 'kg');
+                                  if (!item.inventory_unit || item.inventory_unit === item.unit) {
+                                    handleUpdateItem(item.id, 'inventory_unit', defaultLooseUnit);
                                   }
                                 }}
                                 className={`px-2 py-0.5 rounded-md font-semibold transition-all ${
@@ -1627,7 +1691,7 @@ export const InvoiceScanner: React.FC = () => {
                                     <div>
                                       <label className="text-[10px] font-semibold text-[#5E6C64] block">Storage Unit</label>
                                       <select
-                                        value={item.inventory_unit || (item.unit?.toLowerCase().includes('l') ? 'L' : 'kg')}
+                                        value={item.inventory_unit || detectDefaultBasisUnit(item.unit || '', true)}
                                         onChange={(e) => handleUpdateItem(item.id, 'inventory_unit', e.target.value)}
                                         className="w-full px-2 py-1 rounded border border-[#DDE9DF] text-xs font-semibold text-[#252D29] bg-white focus:outline-none"
                                       >
@@ -1656,7 +1720,7 @@ export const InvoiceScanner: React.FC = () => {
                                     Physical stock added:{' '}
                                     <strong>
                                       {round3(Number(item.quantity || 0) * Number(item.conversion_factor || 1))}{' '}
-                                      {item.inventory_unit || (item.unit?.toLowerCase().includes('l') ? 'L' : 'kg')}
+                                      {item.inventory_unit || detectDefaultBasisUnit(item.unit || '', true)}
                                     </strong>
                                   </div>
                                 </div>

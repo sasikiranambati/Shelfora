@@ -10,12 +10,14 @@ const rawUrl = (env.VITE_API_URL || '').trim();
 // so requests are proxied by Vite (/api -> http://127.0.0.1:8000), avoiding CORS and IPv4/IPv6 localhost issues.
 // In Node.js CLI environments (tests/scripts), fallback to http://127.0.0.1:8000 since fetch requires an absolute URL.
 const isBrowser = typeof window !== 'undefined' && Boolean(window.location?.origin);
-const API_BASE_URL = (isBrowser && env.DEV && (rawUrl === '' || rawUrl.includes('localhost') || rawUrl.includes('127.0.0.1')))
+const normalizedUrl = rawUrl.replace(/\/+$/, '').replace(/\/api\/v1$/i, '');
+const API_BASE_URL = (isBrowser && env.DEV && (normalizedUrl === '' || normalizedUrl.includes('localhost') || normalizedUrl.includes('127.0.0.1')))
   ? ''
-  : (rawUrl ? rawUrl.replace(/\/+$/, '') : 'http://127.0.0.1:8000');
+  : (normalizedUrl || 'http://127.0.0.1:8000');
 const TOKEN_KEY = 'shoppulse_token';
-const NETWORK_ERROR_MESSAGE =
-  'Unable to connect to Shelfora backend server. Please verify the backend is running on http://127.0.0.1:8000.';
+const NETWORK_ERROR_MESSAGE = env.DEV
+  ? 'Unable to connect to Shelfora backend server. Please verify the backend is running on http://127.0.0.1:8000.'
+  : 'Unable to reach the Shelfora server. Please check your internet connection or try again in a moment.';
 
 export interface RequestOptions extends RequestInit {
   params?: Record<string, string | number | boolean | undefined | null>;
@@ -71,7 +73,9 @@ function toApiError(status: number, statusText: string, data: any, endpoint: str
 
   if (status === 502 || status === 504) {
     category = 'PROXY_OR_BACKEND_UNAVAILABLE';
-    errorMessage = 'Backend server is unavailable (502 Bad Gateway). Please make sure the FastAPI backend is running on port 8000.';
+    errorMessage = env.DEV
+      ? 'Backend server is unavailable (502 Bad Gateway). Please make sure the FastAPI backend is running on port 8000.'
+      : 'Backend server is temporarily unavailable. Please wait a moment and try again.';
   } else if (status === 503) {
     category = 'SERVICE_UNAVAILABLE';
     errorMessage = 'Backend service is temporarily unavailable (503 Service Unavailable).';

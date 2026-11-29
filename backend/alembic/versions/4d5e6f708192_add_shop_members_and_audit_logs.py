@@ -33,7 +33,7 @@ def upgrade() -> None:
             sa.Column('shop_id', postgresql.UUID(as_uuid=True), nullable=False),
             sa.Column('user_id', postgresql.UUID(as_uuid=True), nullable=False),
             sa.Column('role', sa.String(length=20), nullable=False, server_default='CASHIER'),
-            sa.Column('is_active', sa.Boolean(), nullable=False, server_default=sa.text('1')),
+            sa.Column('is_active', sa.Boolean(), nullable=False, server_default=sa.true()),
             sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=True),
             sa.Column('updated_at', sa.DateTime(timezone=True), nullable=True),
             sa.ForeignKeyConstraint(['shop_id'], ['shops.id'], ondelete='CASCADE'),
@@ -55,7 +55,7 @@ def upgrade() -> None:
                         bind.execute(
                             sa.text(
                                 "INSERT INTO shop_members (id, shop_id, user_id, role, is_active) "
-                                "VALUES (:id, :s_id, :u_id, 'OWNER', 1)"
+                                "VALUES (:id, :s_id, :u_id, 'OWNER', TRUE)"
                             ),
                             {"id": str(uuid.uuid4()), "s_id": str(shop_id), "u_id": str(owner_id)}
                         )

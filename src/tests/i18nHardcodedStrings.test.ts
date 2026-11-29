@@ -18,7 +18,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '..');
 
 /** Current count of hardcoded strings. Only ever lowered as strings are migrated. */
-export const HARDCODED_BASELINE = 703;
+export const HARDCODED_BASELINE = 695;
 
 /** Surfaces already fully migrated to translation keys. Must stay at zero. */
 export const MIGRATED_FILES = ['pages/Insights.tsx'];

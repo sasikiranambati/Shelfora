@@ -129,3 +129,25 @@ export const useLanguage = (): LanguageContextType => {
   }
   return context;
 };
+
+export const useOptionalLanguage = (): Pick<LanguageContextType, 'language' | 't'> => {
+  const context = useContext(LanguageContext);
+  if (context) return context;
+  return {
+    language: 'en',
+    t: (key: string, params?: Record<string, string | number>): string => {
+      let cur: any = en;
+      for (const k of key.split('.')) {
+        if (cur && typeof cur === 'object' && k in cur) cur = cur[k];
+        else return key;
+      }
+      if (typeof cur !== 'string') return key;
+      if (params) {
+        Object.entries(params).forEach(([pk, val]) => {
+          cur = (cur as string).replace(new RegExp(`\\{${pk}\\}`, 'g'), String(val));
+        });
+      }
+      return cur;
+    },
+  };
+};

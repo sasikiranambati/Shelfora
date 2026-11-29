@@ -1,0 +1,48 @@
+databases:
+  - name: shelfora-db
+    plan: free
+    databaseName: shelfora
+    user: shelfora_user
+
+services:
+  - type: web
+    name: shelfora-api
+    runtime: docker
+    plan: starter
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    preDeployCommand: cd /app/backend && alembic upgrade head
+    disk:
+      name: shelfora-storage
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: AUTO_INIT_DB
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: shelfora-db
+          property: connectionString
+      - key: BACKEND_CORS_ORIGINS
+        sync: false
+      - key: DOC_PREP_STORAGE_DIR
+        value: /var/data/doc_prep
+      - key: DOC_PREP_ARCHIVE_DIR
+        value: /var/data/invoice_documents
+      - key: INVOICE_UPLOAD_DIR
+        value: /var/data/invoices
+      - key: OCR_CACHE_DIR
+        value: /var/data/ocr_cache
+      - key: DOC_PREP_MAX_PARALLEL_OCR
+        value: "1"
+      - key: DOC_PREP_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: VOICE_MODE
+        value: mock
+      - key: MRP_PROVIDER
+        value: openmrp

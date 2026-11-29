@@ -256,9 +256,20 @@ export async function signInWithEmail(
 }
 
 /**
- * Sign in as a local offline Demo Store user (zero backend requirements).
+ * Demo store shortcut is strictly restricted to development/test builds and never active in production.
+ */
+export function isDemoLoginEnabled(): boolean {
+  const env = (typeof import.meta !== 'undefined' && import.meta.env) ? import.meta.env : undefined;
+  return Boolean(env?.DEV) && !env?.PROD;
+}
+
+/**
+ * Sign in as a local offline Demo Store user (zero backend requirements; development only).
  */
 export async function loginAsDemo(rememberMe = false): Promise<UserProfile> {
+  if (!import.meta.env.DEV || import.meta.env.PROD || !isDemoLoginEnabled()) {
+    throw new Error('Demo store login is disabled in production. Please sign in with your account.');
+  }
   await applyAuthPersistence(rememberMe);
   try {
     await authApi.login('ramesh.sharma@example.com', 'password123');
@@ -351,7 +362,7 @@ export function onAuthUserChanged(callback: (user: any) => void): () => void {
       .catch(() => callback(null));
   } else {
     const local = getLocalSession();
-    if (local) {
+    if (local && isDemoLoginEnabled() && local.uid.startsWith('demo_')) {
       callback({ uid: local.uid, email: local.email, displayName: local.displayName });
     } else {
       callback(null);
@@ -360,7 +371,7 @@ export function onAuthUserChanged(callback: (user: any) => void): () => void {
 
   const handleAuthChange = () => {
     const current = getLocalSession();
-    if (current && (getAccessToken() || current.uid.startsWith('demo_'))) {
+    if (current && (getAccessToken() || (isDemoLoginEnabled() && current.uid.startsWith('demo_')))) {
       callback({ uid: current.uid, email: current.email, displayName: current.displayName });
     } else {
       callback(null);

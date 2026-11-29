@@ -1,7 +1,14 @@
 import uuid
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+import db.models  # noqa: F401
+from api.deps import get_db
+from db.models.product import Product
+from db.session import Base
 from main import app
 from core.config import settings
 from services.speech import MockSpeechService, SarvamSpeechService, get_speech_service
@@ -9,7 +16,62 @@ from services.voice_parser import extract_items_from_transcript
 from services.inventory_matcher import match_items_to_inventory, to_candidate
 from schemas.voice import VoiceProductCandidate
 
+SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"
+_engine = create_engine(
+    SQLALCHEMY_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+_TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
+
+
+def _override_get_db():
+    db = _TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 client = TestClient(app)
+
+
+def _create_authenticated_shop_with_products(items: list[dict]) -> dict:
+    Base.metadata.create_all(bind=_engine)
+    app.dependency_overrides[get_db] = _override_get_db
+    email = f"voice_{uuid.uuid4().hex[:8]}@example.com"
+    client.post("/api/v1/auth/register", json={"email": email, "password": "password123"})
+    token = client.post("/api/v1/auth/login", json={"email": email, "password": "password123"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    shop_res = client.post("/api/v1/shops", json={
+        "shop_name": "Voice API Test Store",
+        "owner_name": "Test Owner",
+        "business_type": "Grocery/Kirana",
+        "location": "Hyderabad",
+    }, headers=headers)
+    shop_id = uuid.UUID(shop_res.json()["id"])
+    db = _TestingSessionLocal()
+    try:
+        for item in items:
+            db.add(Product(
+                id=uuid.uuid4(),
+                shop_id=shop_id,
+                name=item["name"],
+                selling_price=item["selling_price"],
+                purchase_price=round(item["selling_price"] * 0.8, 2),
+                mrp=item["selling_price"] * 1.2,
+                current_stock=item["current_stock"],
+                unit=item["unit"],
+                category=item.get("category", "Staples"),
+                pricing_status="VERIFIED",
+                price_basis_quantity=1.0,
+                price_basis_unit=item["unit"],
+                is_active=True,
+            ))
+        db.commit()
+    finally:
+        db.close()
+    return headers
 
 # Standard mock catalog matching user scenarios
 SAMPLE_CATALOG = [
@@ -222,99 +284,75 @@ def test_voice_status_api():
     assert data["is_mock"] is True
     assert len(data["supported_languages"]) > 0
 
-def test_voice_process_api_with_custom_products():
-    custom_prods = [
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Tata Salt 1kg",
-            "selling_price": 28.0,
-            "current_stock": 50,
-            "unit": "pkt",
-            "category": "Staples"
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Parle-G",
-            "selling_price": 10.0,
-            "current_stock": 100,
-            "unit": "pack",
-            "category": "Snacks"
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Aashirvaad Atta",
-            "selling_price": 55.0,
-            "current_stock": 25,
-            "unit": "bag",
-            "category": "Staples"
+def test_voice_process_api_with_authenticated_shop_catalog():
+    try:
+        headers = _create_authenticated_shop_with_products([
+            {"name": "Tata Salt 1kg", "selling_price": 28.0, "current_stock": 50, "unit": "pkt", "category": "Staples"},
+            {"name": "Parle-G", "selling_price": 10.0, "current_stock": 100, "unit": "pack", "category": "Snacks"},
+            {"name": "Aashirvaad Atta", "selling_price": 55.0, "current_stock": 25, "unit": "bag", "category": "Staples"},
+        ])
+
+        payload = {
+            "simulation_text": "2 Tata Salt 1kg, 3 Parle-G and 1 Aashirvaad Atta",
+            "language_code": "en-IN",
         }
-    ]
 
-    payload = {
-        "simulation_text": "2 Tata Salt 1kg, 3 Parle-G and 1 Aashirvaad Atta",
-        "language_code": "en-IN",
-        "custom_products": custom_prods
-    }
+        response = client.post("/api/v1/voice/process", json=payload, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_mock"] is True
+        assert len(data["matched_items"]) == 3
+        assert data["subtotal"] == (2 * 28.0) + (3 * 10.0) + (1 * 55.0)
+        assert data["total"] == data["subtotal"]
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=_engine)
 
-    response = client.post("/api/v1/voice/process", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["is_mock"] is True
-    assert len(data["matched_items"]) == 3
-    assert data["subtotal"] == (2 * 28.0) + (3 * 10.0) + (1 * 55.0)
-    assert data["total"] == data["subtotal"]
 
 def test_voice_process_api_telugu_simulation():
-    custom_prods = [
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Rice 1kg",
-            "selling_price": 60.0,
-            "current_stock": 50,
-            "unit": "kg",
-            "category": "Staples"
+    try:
+        headers = _create_authenticated_shop_with_products([
+            {"name": "Rice 1kg", "selling_price": 60.0, "current_stock": 50, "unit": "kg", "category": "Staples"},
+        ])
+
+        payload = {
+            "simulation_text": "రెండు కిలోల బియ్యం నూట ఇరవై రూపాయలు",
+            "language_code": "te-IN",
         }
-    ]
 
-    payload = {
-        "simulation_text": "రెండు కిలోల బియ్యం నూట ఇరవై రూపాయలు",
-        "language_code": "te-IN",
-        "custom_products": custom_prods
-    }
+        response = client.post("/api/v1/voice/process", json=payload, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["matched_items"]) == 1
+        assert data["matched_items"][0]["name"] == "Rice 1kg"
+        assert data["matched_items"][0]["quantity"] == 2
+        assert data["matched_items"][0]["total_price"] == 120.0
+        assert len(data["unmatched_items"]) == 0
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=_engine)
 
-    response = client.post("/api/v1/voice/process", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["matched_items"]) == 1
-    assert data["matched_items"][0]["name"] == "Rice 1kg"
-    assert data["matched_items"][0]["quantity"] == 2
-    assert data["matched_items"][0]["total_price"] == 120.0
-    assert len(data["unmatched_items"]) == 0
 
 def test_voice_process_api_hindi_simulation():
-    custom_prods = [
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Rice 1kg",
-            "selling_price": 60.0,
-            "current_stock": 50,
-            "unit": "kg",
-            "category": "Staples"
+    try:
+        headers = _create_authenticated_shop_with_products([
+            {"name": "Rice 1kg", "selling_price": 60.0, "current_stock": 50, "unit": "kg", "category": "Staples"},
+        ])
+
+        payload = {
+            "simulation_text": "दो किलो चावल एक सौ बीस रुपये",
+            "language_code": "hi-IN",
         }
-    ]
 
-    payload = {
-        "simulation_text": "दो किलो चावल एक सौ बीस रुपये",
-        "language_code": "hi-IN",
-        "custom_products": custom_prods
-    }
-
-    response = client.post("/api/v1/voice/process", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["matched_items"]) == 1
-    assert data["matched_items"][0]["name"] == "Rice 1kg"
-    assert data["matched_items"][0]["quantity"] == 2
-    assert data["matched_items"][0]["total_price"] == 120.0
-    assert len(data["unmatched_items"]) == 0
+        response = client.post("/api/v1/voice/process", json=payload, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["matched_items"]) == 1
+        assert data["matched_items"][0]["name"] == "Rice 1kg"
+        assert data["matched_items"][0]["quantity"] == 2
+        assert data["matched_items"][0]["total_price"] == 120.0
+        assert len(data["unmatched_items"]) == 0
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=_engine)
 

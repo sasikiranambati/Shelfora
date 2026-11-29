@@ -40,6 +40,15 @@ const check = (n, ok, d = '') => { results.push(ok); console.log(`${ok ? 'PASS' 
     await page.setInputFiles('input[type=file]:not([multiple]):not([capture])', file);
     await page.click('button:has-text("Extract Line Items")');
     await page.waitForSelector('text=Extracted Grocery Line Items', { timeout: 120000 });
+    // Populate any loose item's required retail selling price if empty so header metadata/duplicate checks run
+    const emptyPriceInputs = page.locator('input[placeholder="Enter price"]');
+    const missingPrices = await emptyPriceInputs.count();
+    for (let idx = 0; idx < missingPrices; idx++) {
+      const inp = emptyPriceInputs.nth(idx);
+      if (!(await inp.inputValue())) {
+        await inp.fill('150');
+      }
+    }
     // Every printed unit is registered and the 2.5 kg line suits its unit: nothing needs correcting
     blockedLines += (await page.locator('[data-testid="unit-warning"]').count()) + (await page.locator('text=Whole units only').count());
   }

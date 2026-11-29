@@ -3,6 +3,7 @@ Secure storage and file retrieval service for generated Excel invoice workbooks.
 Guarantees collision-free filenames, prevents path traversal, and manages temporary files safely.
 """
 
+import json
 import os
 import re
 import tempfile
@@ -26,9 +27,12 @@ class WorkbookStorageManager:
 
     def __init__(self, config: Optional[GroceryOCRConfig] = None, base_dir: Optional[str] = None):
         self.config = config or default_config
-        # Store in project uploads/invoices or system temp
+        # Store in configured persistent directory, project uploads/invoices, or system temp
+        env_dir = (os.environ.get("INVOICE_UPLOAD_DIR") or "").strip()
         if base_dir:
             self.base_dir = Path(base_dir).resolve()
+        elif env_dir:
+            self.base_dir = Path(env_dir).resolve()
         else:
             # Check uploads/invoices relative to current working dir or project root
             if Path("uploads/invoices").parent.exists():
@@ -59,7 +63,8 @@ class WorkbookStorageManager:
         self,
         workbook_bytes: bytes,
         invoice_id: str,
-        original_filename: Optional[str] = None
+        original_filename: Optional[str] = None,
+        shop_id: Optional[str] = None,
     ) -> str:
         """
         Saves raw XLSX bytes securely to disk and returns the absolute file path.
@@ -68,6 +73,7 @@ class WorkbookStorageManager:
             workbook_bytes: Genuine XLSX file bytes.
             invoice_id: Identifier for invoice.
             original_filename: Original user uploaded document name for tagging.
+            shop_id: Optional owning shop UUID string written to adjacent .meta.json sidecar.
 
         Returns:
             Absolute filesystem path to saved file.
@@ -92,11 +98,40 @@ class WorkbookStorageManager:
             with open(target_path, "wb") as f:
                 f.write(workbook_bytes)
 
+            if shop_id:
+                self.set_workbook_owner(str(target_path), str(shop_id), invoice_id=invoice_id)
+
             logger.info("Saved genuine XLSX workbook to %s (%d bytes)", target_path, len(workbook_bytes))
             return str(target_path)
         except Exception as exc:
             logger.error("Failed to save workbook for %s: %s", invoice_id, exc)
             raise ExcelGenerationError(f"Failed to persist workbook to disk: {exc}", details={"invoice_id": invoice_id})
+
+    @staticmethod
+    def _meta_path(xlsx_path: Path) -> Path:
+        return Path(f"{xlsx_path}.meta.json")
+
+    def set_workbook_owner(self, file_path: str, shop_id: str, invoice_id: Optional[str] = None) -> None:
+        """Record owning shop_id alongside a saved workbook so downloads verify tenant isolation."""
+        path = Path(file_path).resolve()
+        meta_path = self._meta_path(path)
+        meta_path.write_text(
+            json.dumps({"shop_id": str(shop_id), "invoice_id": invoice_id}),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def get_workbook_shop_id(file_path: str) -> Optional[str]:
+        """Read recorded owning shop_id for an XLSX workbook, or None if missing/corrupt."""
+        meta_path = Path(f"{Path(file_path).resolve()}.meta.json")
+        if not meta_path.is_file():
+            return None
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            sid = data.get("shop_id")
+            return str(sid) if sid else None
+        except Exception:
+            return None
 
     def get_workbook_bytes(self, file_path: str) -> bytes:
         """
@@ -116,11 +151,14 @@ class WorkbookStorageManager:
             raise ExcelGenerationError(f"Cannot read workbook: {exc}", details={"path": file_path})
 
     def delete_workbook(self, file_path: str) -> bool:
-        """Safely removes a temporary workbook file."""
+        """Safely removes a temporary workbook file and any ownership sidecar."""
         try:
             path = Path(file_path).resolve()
             if path.exists() and path.is_file() and str(path).startswith(str(self.base_dir)):
                 path.unlink()
+                meta_path = self._meta_path(path)
+                if meta_path.is_file():
+                    meta_path.unlink()
                 logger.debug("Deleted workbook: %s", file_path)
                 return True
             return False
@@ -139,6 +177,9 @@ class WorkbookStorageManager:
                     if age > max_age_seconds:
                         try:
                             item.unlink()
+                            meta_path = self._meta_path(item)
+                            if meta_path.is_file():
+                                meta_path.unlink()
                             removed_count += 1
                         except Exception:
                             pass

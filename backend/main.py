@@ -7,9 +7,10 @@ _backend_dir = Path(__file__).resolve().parent
 if str(_backend_dir) not in sys.path:
     sys.path.insert(0, str(_backend_dir))
 
+from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from core.config import settings
+from core.config import Settings, settings
 from api.main import api_router
 from db.session import Base, engine
 import db.models  # noqa
@@ -105,35 +106,51 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    docs_url="/docs",
-    lifespan=lifespan,
-)
+def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
+    cfg = app_settings or settings
+    is_prod = cfg.is_production
 
-# Set all CORS enabled origins
-origins = [str(origin) for origin in settings.BACKEND_CORS_ORIGINS] if settings.BACKEND_CORS_ORIGINS else []
-if "http://127.0.0.1:5173" not in origins:
-    origins.append("http://127.0.0.1:5173")
-if "http://localhost:5173" not in origins:
-    origins.append("http://localhost:5173")
+    application = FastAPI(
+        title=cfg.PROJECT_NAME,
+        openapi_url=None if is_prod else f"{cfg.API_V1_STR}/openapi.json",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        lifespan=lifespan,
+    )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    # Set CORS enabled origins (explicit allowlist only in production)
+    origins = [
+        str(origin).strip().rstrip("/")
+        for origin in (cfg.BACKEND_CORS_ORIGINS or [])
+        if str(origin).strip() and str(origin).strip() != "*"
+    ]
+    if not is_prod:
+        if "http://127.0.0.1:5173" not in origins:
+            origins.append("http://127.0.0.1:5173")
+        if "http://localhost:5173" not in origins:
+            origins.append("http://localhost:5173")
 
-app.include_router(api_router, prefix=settings.API_V1_STR)
+    cors_kwargs = {
+        "allow_origins": origins,
+        "allow_credentials": True,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+    if not is_prod:
+        cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 
-@app.get("/")
-def root():
-    # Shelfora API root health entry
-    return {"message": "Welcome to Shelfora API"}
+    application.add_middleware(CORSMiddleware, **cors_kwargs)
+    application.include_router(api_router, prefix=cfg.API_V1_STR)
+
+    @application.get("/")
+    def root():
+        # Shelfora API root health entry
+        return {"message": "Welcome to Shelfora API"}
+
+    return application
+
+
+app = create_app()
 
 if __name__ == "__main__":
     import uvicorn

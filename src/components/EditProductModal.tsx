@@ -91,10 +91,10 @@ export const EditProductModal: React.FC<EditProductModalProps> = ({ isOpen, onCl
 
   const isDirty = Boolean(
     values &&
-      initialValues &&
-      basis &&
-      initialBasis &&
-      (isProductFormDirty(values, initialValues) || isBasisDirty(basis, initialBasis)),
+    initialValues &&
+    basis &&
+    initialBasis &&
+    (isProductFormDirty(values, initialValues) || isBasisDirty(basis, initialBasis)),
   );
 
   const requestClose = () => {
@@ -134,10 +134,10 @@ export const EditProductModal: React.FC<EditProductModalProps> = ({ isOpen, onCl
     unitChanged ||
     Boolean(
       basisErrors.priceBasisQuantity ||
-        basisErrors.priceBasisUnit ||
-        basisErrors.mrp ||
-        basisErrors.mrpBasisQuantity ||
-        basisErrors.mrpBasisUnit,
+      basisErrors.priceBasisUnit ||
+      basisErrors.mrp ||
+      basisErrors.mrpBasisQuantity ||
+      basisErrors.mrpBasisUnit,
     );
 
   const handleChange = (field: ProductFormField, value: string) => {
@@ -220,8 +220,8 @@ export const EditProductModal: React.FC<EditProductModalProps> = ({ isOpen, onCl
     product.pricingStatus === 'VERIFIED'
       ? 'bg-[#E5EEE6] text-[#18382B] border-[#52745D]/30'
       : product.pricingStatus === 'NEEDS_REVIEW'
-      ? 'bg-[#FEF9EB] text-[#A66A16] border-[#A66A16]/30'
-      : 'bg-[#F7F5EF] text-[#69736C] border-[#E3E5DE]';
+        ? 'bg-[#FEF9EB] text-[#A66A16] border-[#A66A16]/30'
+        : 'bg-[#F7F5EF] text-[#69736C] border-[#E3E5DE]';
 
   const hasCompatibilityBlockingError = Boolean(
     liveBasisCheck.unitError || liveBasisCheck.priceBasisUnitError || liveBasisCheck.mrpBasisUnitError,
@@ -446,11 +446,10 @@ export const EditProductModal: React.FC<EditProductModalProps> = ({ isOpen, onCl
           {requiresBasisConfirmation && (
             <div
               data-testid="unit-change-warning"
-              className={`rounded-lg border p-3 text-xs space-y-2 ${
-                hasCompatibilityBlockingError
-                  ? 'bg-[#FDF2F2] border-[#B93838]/30 text-[#B93838]'
-                  : 'bg-[#FEF9EB] border-[#A66A16]/30 text-[#7C4D0E]'
-              }`}
+              className={`rounded-lg border p-3 text-xs space-y-2 ${hasCompatibilityBlockingError
+                ? 'bg-[#FDF2F2] border-[#B93838]/30 text-[#B93838]'
+                : 'bg-[#FEF9EB] border-[#A66A16]/30 text-[#7C4D0E]'
+                }`}
             >
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />

@@ -542,7 +542,7 @@ function check(name, ok, detail = '') {
   }
 
   // Simulate typing in modal if UI simulator input is present
-  const simInput = ownerPage.locator('input[placeholder^="Type voice sentence"]').first();
+  const simInput = ownerPage.locator('input[placeholder*="voice sentence" i]').first();
   if (await simInput.isVisible()) {
     await simInput.fill('500g sugar');
     await ownerPage.locator('button:has-text("Simulate")').first().click();

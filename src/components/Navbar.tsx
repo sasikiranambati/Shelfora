@@ -41,7 +41,7 @@ const pageLabelMap: Record<PageRoute, string> = {
   insights: 'nav.shopInsights',
   scanner: 'nav.scanner',
   settings: 'nav.settingsMore',
-  landing: 'Home',
+  landing: 'nav.home',
   login: 'auth.loginBtn',
   signup: 'auth.createAccount',
 };
@@ -132,9 +132,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={onToggleSidebar}
-              aria-label={isSidebarCollapsed ? 'Expand sidebar navigation' : 'Collapse sidebar navigation'}
+              aria-label={isSidebarCollapsed ? t('nav.expandSidebarNav') : t('nav.collapseSidebarNav')}
               aria-expanded={!isSidebarCollapsed}
-              title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              title={isSidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
               className="hidden md:flex w-9 h-9 rounded-lg bg-[#FAF8F2] hover:bg-[#F3EFE3] border border-[#DDE9DF] text-[#252D29] items-center justify-center transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none"
             >
               {isSidebarCollapsed ? (
@@ -165,7 +165,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           {isLoggedIn && (
             <div 
               className="hidden lg:flex items-center gap-1.5 pl-3 border-l border-[#DDE9DF] text-xs font-semibold text-[#5E6C64]"
-              aria-label="Current section"
+              aria-label={t('nav.currentSection')}
             >
               <ChevronRight className="w-3.5 h-3.5 text-[#5E6C64]/60" aria-hidden="true" />
               <span className="truncate max-w-[160px] text-[#252D29]">
@@ -184,14 +184,14 @@ export const Navbar: React.FC<NavbarProps> = ({
               type="button"
               id="global-search-header-btn"
               onClick={onOpenSearch}
-              aria-label="Search products, bills, invoices"
+              aria-label={t('nav.searchPlaceholder')}
               aria-keyshortcuts="Control+K Meta+K /"
               className="w-full hidden sm:flex items-center justify-between gap-2.5 px-3.5 py-1.5 rounded-lg border border-[#DDE9DF] bg-[#FAF8F2] hover:bg-white hover:border-[#23866A]/40 focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none text-[#5E6C64] text-xs font-medium cursor-pointer transition-all shadow-2xs group"
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <Search className="w-3.5 h-3.5 shrink-0 text-[#5E6C64] group-hover:text-[#153D32] transition-colors" aria-hidden="true" />
                 <span className="truncate text-left text-[#5E6C64] font-normal">
-                  Search products, bills, invoices...
+                  {t('nav.searchPlaceholder')}
                 </span>
               </div>
               <kbd className="hidden md:inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border border-[#DDE9DF] bg-white text-[#5E6C64] shadow-3xs shrink-0 select-none">
@@ -212,7 +212,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   type="button"
                   onClick={onOpenSearch}
-                  aria-label="Search products, bills, invoices"
+                  aria-label={t('nav.searchPlaceholder')}
                   className="sm:hidden w-8 h-8 rounded-lg bg-[#FAF8F2] hover:bg-[#F3EFE3] border border-[#DDE9DF] text-[#252D29] flex items-center justify-center transition-colors cursor-pointer active:scale-95 focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none"
                 >
                   <Search className="w-4 h-4 text-[#252D29]" />
@@ -229,8 +229,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                     setShowNotifications(!showNotifications);
                     setIsProfileOpen(false);
                   }}
-                  title="Notifications"
-                  aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
+                  title={t('nav.notificationsLabel')}
+                  aria-label={unreadCount > 0 ? t('nav.notificationsUnreadLabel', { count: unreadCount }) : t('nav.notificationsLabel')}
                   aria-expanded={showNotifications}
                   aria-controls="notifications-panel"
                   className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-[#FAF8F2] hover:bg-[#F3EFE3] border border-[#DDE9DF] text-[#252D29] flex items-center justify-center transition-colors cursor-pointer relative focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none active:scale-95"
@@ -264,8 +264,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                     setIsProfileOpen(!isProfileOpen);
                     setShowNotifications(false);
                   }}
-                  title={`${userDisplayName} • ${currentShopName} (${isOnline ? 'Online' : 'Offline'})`}
-                  aria-label="User account menu"
+                  title={`${userDisplayName} • ${currentShopName} (${isOnline ? t('nav.connectedOnline') : t('nav.offlineStatus')})`}
+                  aria-label={t('nav.userAccountMenu')}
                   aria-expanded={isProfileOpen}
                   aria-controls="user-profile-dropdown"
                   className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-[#E7F3EE] text-[#153D32] hover:bg-[#B9E5D0] border border-[#23866A]/25 flex items-center justify-center font-bold text-xs tracking-wider transition-all cursor-pointer relative focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none active:scale-95"
@@ -282,7 +282,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                           : 'bg-[#287A4B]'
                     }`}
                     aria-hidden="true"
-                    title={isOnline ? (isSyncing ? 'Syncing...' : 'Connected online') : 'Offline'}
+                    title={isOnline ? (isSyncing ? t('nav.syncing') : t('nav.connectedOnline')) : t('nav.offlineStatus')}
                   />
                 </button>
 
@@ -328,10 +328,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                           }`} />
                           <span className="font-medium">
                             {!isOnline
-                              ? `Offline (${totalPendingCount} pending)`
+                              ? t('nav.offlinePending', { count: totalPendingCount })
                               : isSyncing
-                                ? 'Syncing...'
-                                : 'Connected online'}
+                                ? t('nav.syncing')
+                                : t('nav.connectedOnline')}
                           </span>
                         </div>
                         {!isOnline && (
@@ -341,7 +341,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                             className="text-[#153D32] font-semibold hover:underline cursor-pointer flex items-center gap-1"
                           >
                             <RefreshCw className="w-3 h-3" />
-                            <span>Sync</span>
+                            <span>{t('nav.sync')}</span>
                           </button>
                         )}
                       </div>
@@ -359,7 +359,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         className="w-full flex items-center gap-2.5 px-4 py-2 text-xs font-medium text-[#252D29] hover:bg-[#FAF8F2] transition-colors cursor-pointer text-left focus-visible:bg-[#FAF8F2] focus-visible:outline-none"
                       >
                         <User className="w-4 h-4 text-[#5E6C64]" aria-hidden="true" />
-                        <span>Profile & Account</span>
+                        <span>{t('nav.profileAccount')}</span>
                       </button>
 
                       {/* Store Settings Link */}
@@ -372,7 +372,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         className="w-full flex items-center gap-2.5 px-4 py-2 text-xs font-medium text-[#252D29] hover:bg-[#FAF8F2] transition-colors cursor-pointer text-left focus-visible:bg-[#FAF8F2] focus-visible:outline-none"
                       >
                         <Store className="w-4 h-4 text-[#5E6C64]" aria-hidden="true" />
-                        <span>Store Settings</span>
+                        <span>{t('nav.storeSettings')}</span>
                       </button>
 
                       {/* Language Preferences Action */}
@@ -386,7 +386,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       >
                         <div className="flex items-center gap-2.5">
                           <Globe className="w-4 h-4 text-[#5E6C64]" aria-hidden="true" />
-                          <span>Language Preferences</span>
+                          <span>{t('nav.languagePreferences')}</span>
                         </div>
                         <span className="text-[10px] font-semibold text-[#153D32] bg-[#E7F3EE] px-2 py-0.5 rounded-md">
                           {currentLanguageMeta.nativeName}
@@ -403,7 +403,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         className="w-full flex items-center gap-2.5 px-4 py-2 text-xs font-medium text-[#252D29] hover:bg-[#FAF8F2] transition-colors cursor-pointer text-left focus-visible:bg-[#FAF8F2] focus-visible:outline-none"
                       >
                         <Settings className="w-4 h-4 text-[#5E6C64]" aria-hidden="true" />
-                        <span>General Settings</span>
+                        <span>{t('nav.generalSettings')}</span>
                       </button>
                     </div>
 
@@ -435,8 +435,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   type="button"
                   onClick={onOpenMobileMenu}
-                  title="Navigation Menu"
-                  aria-label="Open navigation menu"
+                  title={t('nav.navigationMenu')}
+                  aria-label={t('nav.openNavigationMenu')}
                   aria-controls="mobile-nav-drawer"
                   aria-haspopup="dialog"
                   className="md:hidden w-8 h-8 rounded-lg bg-[#FAF8F2] hover:bg-[#F3EFE3] border border-[#DDE9DF] text-[#252D29] flex items-center justify-center transition-colors cursor-pointer active:scale-95 focus-visible:ring-2 focus-visible:ring-[#153D32] focus-visible:outline-none"

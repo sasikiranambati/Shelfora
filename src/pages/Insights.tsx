@@ -200,14 +200,14 @@ export const Insights: React.FC = () => {
           role="tab"
           aria-selected={activeTab === 'sales'}
           onClick={() => setActiveTab('sales')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
+          className={`flex items-center gap-2 px-2.5 sm:px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-w-0 sm:shrink-0 ${
             activeTab === 'sales'
               ? 'bg-[#153D32] text-[#FAF8F2] shadow-sm'
               : 'text-[#5E6C64] hover:bg-[#FAF8F2] hover:text-[#153D32]'
           }`}
         >
-          <TrendingUp className="w-4 h-4 text-[#23866A]" />
-          <span>{t('insightsPage.tabSales')}</span>
+          <TrendingUp className="w-4 h-4 text-[#23866A] shrink-0" />
+          <span className="truncate">{t('insightsPage.tabSales')}</span>
         </button>
 
         <button
@@ -215,16 +215,16 @@ export const Insights: React.FC = () => {
           role="tab"
           aria-selected={activeTab === 'inventory'}
           onClick={() => setActiveTab('inventory')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
+          className={`flex items-center gap-2 px-2.5 sm:px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-w-0 sm:shrink-0 ${
             activeTab === 'inventory'
               ? 'bg-[#153D32] text-[#FAF8F2] shadow-sm'
               : 'text-[#5E6C64] hover:bg-[#FAF8F2] hover:text-[#153D32]'
           }`}
         >
-          <Package className="w-4 h-4 text-[#D6AE62]" />
-          <span>{t('insightsPage.tabInventory')}</span>
+          <Package className="w-4 h-4 text-[#D6AE62] shrink-0" />
+          <span className="truncate">{t('insightsPage.tabInventory')}</span>
           {inventoryData && inventoryData.counts.needs_attention > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-[#EF806D] text-white">
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-[#EF806D] text-white shrink-0">
               {inventoryData.counts.needs_attention}
             </span>
           )}
@@ -235,16 +235,16 @@ export const Insights: React.FC = () => {
           role="tab"
           aria-selected={activeTab === 'forecast'}
           onClick={() => setActiveTab('forecast')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
+          className={`flex items-center gap-2 px-2.5 sm:px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-w-0 sm:shrink-0 ${
             activeTab === 'forecast'
               ? 'bg-[#153D32] text-[#FAF8F2] shadow-sm'
               : 'text-[#5E6C64] hover:bg-[#FAF8F2] hover:text-[#153D32]'
           }`}
         >
-          <Activity className="w-4 h-4 text-[#23866A]" />
-          <span>{t('insightsPage.tabForecast')}</span>
+          <Activity className="w-4 h-4 text-[#23866A] shrink-0" />
+          <span className="truncate">{t('insightsPage.tabForecast')}</span>
           {forecastAttentionCount > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-[#D6AE62] text-[#153D32]">
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-[#D6AE62] text-[#153D32] shrink-0">
               {forecastAttentionCount}
             </span>
           )}
@@ -255,16 +255,16 @@ export const Insights: React.FC = () => {
           role="tab"
           aria-selected={activeTab === 'ai'}
           onClick={() => setActiveTab('ai')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
+          className={`flex items-center gap-2 px-2.5 sm:px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer min-w-0 sm:shrink-0 ${
             activeTab === 'ai'
               ? 'bg-[#153D32] text-[#FAF8F2] shadow-sm'
               : 'text-[#5E6C64] hover:bg-[#FAF8F2] hover:text-[#153D32]'
           }`}
         >
-          <Sparkles className="w-4 h-4 text-[#23866A]" />
-          <span>{t('insightsPage.tabAi')}</span>
+          <Sparkles className="w-4 h-4 text-[#23866A] shrink-0" />
+          <span className="truncate">{t('insightsPage.tabAi')}</span>
           {aiData && (
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#E7F3EE] text-[#153D32] border border-[#23866A]/20">
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#E7F3EE] text-[#153D32] border border-[#23866A]/20 shrink-0">
               {aiData.overall_business_health}
             </span>
           )}

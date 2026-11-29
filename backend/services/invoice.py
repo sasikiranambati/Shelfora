@@ -46,15 +46,18 @@ from services.pricing_audit import create_pricing_audit_log
 logger = logging.getLogger(__name__)
 
 from services.grocery_ocr.engines.ocr_engine import TesseractOCREngine
+from services.grocery_ocr.excel.storage_manager import WorkbookStorageManager
 from sqlalchemy import null as sa_null
 from services.invoice_reconciliation import reconcile_invoice_total
 from services.money import format_rupees, keep_printed_precision, quantize_half_up, to_decimal, to_number
 from services.stock import add_stock, format_quantity, to_stock_quantity, validate_unit_text, StockError
 from services.unit_registry import (
+    ProductUnitConversion,
     are_units_compatible,
     convert_quantity,
     normalize_unit,
     try_normalize_unit,
+    validate_quantity_unit,
     UnitError,
 )
 from services.pricing_engine import (
@@ -492,6 +495,12 @@ def _extract_invoice_with_new_pipeline(
     if extracted.status == "FAILED":
         raise ValueError(extracted.reason or "Failed to process invoice document.")
 
+    xlsx_path = extracted.metadata.custom_properties.get("xlsx_file_path")
+    if xlsx_path:
+        WorkbookStorageManager().set_workbook_owner(
+            xlsx_path, str(shop_id), invoice_id=extracted.invoice_id
+        )
+
     # External MRP lookup integration
     queries = []
     for it in extracted.items:
@@ -829,6 +838,46 @@ def _extract_invoice_with_new_pipeline(
     meta_total = meta.get("invoice_total")
     tot_amt_res = tot_amt if tot_amt > 0 else (meta_total or 0.0)
 
+    is_pdf_doc = filename.lower().endswith(".pdf") or file_bytes.startswith(b"%PDF")
+    is_text_doc = filename.lower().endswith(".txt") or filename.lower().endswith(".csv")
+    if (not is_pdf_doc and not is_text_doc) and (invoice_number is None or gstin is None):
+        try:
+            import cv2
+            import numpy as np
+            from services.grocery_ocr.processors.image_processor import AdaptiveImageProcessor
+
+            arr = np.frombuffer(file_bytes, np.uint8)
+            raw_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if raw_bgr is not None and min(raw_bgr.shape[:2]) >= 120:
+                upright, _ = AdaptiveImageProcessor().detect_and_correct_cardinal_rotation(raw_bgr)
+                hh = upright.shape[0]
+                hdr_strip = cv2.resize(
+                    upright[: max(1, int(hh * 0.25)), :],
+                    None,
+                    fx=2.0,
+                    fy=2.0,
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                ok_hdr, hdr_png = cv2.imencode(".png", hdr_strip)
+                if ok_hdr:
+                    hdr_page = TesseractOCREngine().recognize(hdr_png.tobytes(), page_number=1)
+                    hdr_lines = [l.text.strip() for l in hdr_page.lines if l.text.strip()]
+                    if hdr_lines:
+                        zoom_meta = extract_metadata(hdr_lines, hdr_text)
+                        if invoice_number is None and zoom_meta.get("invoice_number"):
+                            invoice_number = zoom_meta["invoice_number"]
+                            inv_conf = float(zoom_meta.get("invoice_no_confidence", 80.0))
+                        if gstin is None and zoom_meta.get("gstin"):
+                            gstin = zoom_meta["gstin"]
+                        if supplier_name is None and zoom_meta.get("supplier_name"):
+                            supplier_name = zoom_meta["supplier_name"]
+                            supplier_conf = float(zoom_meta.get("supplier_confidence", 75.0))
+                        if invoice_date is None and zoom_meta.get("invoice_date"):
+                            invoice_date = zoom_meta["invoice_date"]
+                            date_conf = float(zoom_meta.get("date_confidence", 80.0))
+        except Exception as exc:
+            logger.debug("Header zoom OCR fallback skipped: %s", exc)
+
     # C2: compare the line amounts with the printed grand total (warning only; values never changed)
     reconciliation = reconcile_invoice_total(text_lines, [_dec(i.line_total) for i in items])
     for idx_s, text in reconciliation.get("line_suggestions", {}).items():
@@ -1120,33 +1169,58 @@ def confirm_and_update_stock(
             basis_qty = item.price_basis_quantity or (getattr(product, "price_basis_quantity", None) if product else None) or 1.0
             basis_unit = item.price_basis_unit or (getattr(product, "price_basis_unit", None) if product else None) or (product.unit if product else item.unit.strip())
 
+            # Optional explicit product-specific container -> stock conversion (e.g. 1 packet = 1 kg, 1 box = 24 pcs)
+            item_conversions = []
+            target_stock_unit_raw = (item.inventory_unit or (product.unit if product else None) or item.unit).strip()
+            item_unit_canon = validate_unit_text(item.unit, what=f"Unit for '{item.name}'")
+            target_stock_unit_canon = validate_unit_text(target_stock_unit_raw, what=f"Inventory unit for '{item.name}'")
+            if item.conversion_factor is not None:
+                if not are_units_compatible(item_unit_canon, target_stock_unit_canon):
+                    try:
+                        conv = ProductUnitConversion.create(
+                            item_unit_canon,
+                            target_stock_unit_canon,
+                            item.conversion_factor,
+                            product_id=str(product.id) if product else None,
+                        )
+                        item_conversions = [conv]
+                    except UnitError as e:
+                        raise InvoiceValidationError(f"Unit conversion error for '{item.name}': {e}") from e
+
             norm_unit_cost = None
             if not free_line and item.purchase_price is not None:
                 try:
-                    cost_res = calculate_purchase_cost(
-                        quantity=qty,
-                        requested_unit=item.unit,
-                        purchase_price=item.purchase_price,
-                        price_basis_quantity=basis_qty,
-                        price_basis_unit=basis_unit,
-                        product_name=item.name.strip(),
-                    )
-                    prod_stock_unit = (product.unit if product else item.unit).strip()
-                    stock_unit_canon = normalize_unit(prod_stock_unit) if prod_stock_unit else cost_res.pricing_basis_unit
-                    if are_units_compatible(stock_unit_canon, cost_res.pricing_basis_unit):
-                        factor = convert_quantity(Decimal("1.0"), stock_unit_canon, cost_res.pricing_basis_unit)
-                        norm_unit_cost = round_price(cost_res.unit_cost * factor)
+                    if item_conversions:
+                        # Invoice purchase_price is quoted per 1 invoice unit (e.g. per packet/bag/box).
+                        units_per_invoice_unit = convert_quantity(
+                            Decimal("1"), item_unit_canon, target_stock_unit_canon, product_conversions=item_conversions
+                        )
+                        norm_unit_cost = round_price(_dec(item.purchase_price) / units_per_invoice_unit)
                     else:
-                        norm_unit_cost = cost_res.unit_cost
+                        cost_res = calculate_purchase_cost(
+                            quantity=qty,
+                            requested_unit=item.unit,
+                            purchase_price=item.purchase_price,
+                            price_basis_quantity=basis_qty,
+                            price_basis_unit=basis_unit,
+                            product_name=item.name.strip(),
+                        )
+                        prod_stock_unit = (product.unit if product else target_stock_unit_raw).strip()
+                        stock_unit_canon = normalize_unit(prod_stock_unit) if prod_stock_unit else cost_res.pricing_basis_unit
+                        if are_units_compatible(stock_unit_canon, cost_res.pricing_basis_unit):
+                            factor = convert_quantity(Decimal("1.0"), stock_unit_canon, cost_res.pricing_basis_unit)
+                            norm_unit_cost = round_price(cost_res.unit_cost * factor)
+                        else:
+                            norm_unit_cost = cost_res.unit_cost
                 except (PricingEngineError, StockError, UnitError) as e:
                     raise InvoiceValidationError(f"Cost calculation failed for '{item.name}': {e}") from e
 
             if product is not None:
                 product.is_active = True
-                # Converted into the product's stock unit when compatible (250 g into kg -> 0.25); an
-                # incompatible unit is refused. Atomic increase in this transaction (rolled back on error).
+                # Converted into the product's stock unit when compatible or via explicit product_conversions; an
+                # incompatible unit without conversion is refused. Atomic increase in this transaction.
                 try:
-                    stock_add = to_stock_quantity(qty, item.unit, product)
+                    stock_add = to_stock_quantity(qty, item.unit, product, product_conversions=item_conversions or None)
                 except (StockError, UnitError) as e:
                     raise InvoiceValidationError(f"Unit error for '{product.name}': {e}") from e
                 add_stock(db, product, stock_add)
@@ -1241,6 +1315,19 @@ def confirm_and_update_stock(
                     except PricingEngineError as pe:
                         raise InvoiceValidationError(str(pe)) from pe
 
+                try:
+                    if item_conversions:
+                        initial_stock_dec = validate_quantity_unit(
+                            convert_quantity(qty, item_unit_canon, target_stock_unit_canon, product_conversions=item_conversions),
+                            target_stock_unit_canon,
+                        )
+                        new_prod_unit = target_stock_unit_canon
+                    else:
+                        initial_stock_dec = validate_quantity_unit(qty, item_unit_canon)
+                        new_prod_unit = item.unit.strip()
+                except UnitError as e:
+                    raise InvoiceValidationError(f"Unit error for '{item.name}': {e}") from e
+
                 product = Product(
                     shop_id=shop_id,
                     name=item.name.strip(),
@@ -1248,8 +1335,8 @@ def confirm_and_update_stock(
                     # unknown cost (explicit NULL; the column default would otherwise store 0.0)
                     purchase_price=sa_null() if free_line or norm_unit_cost is None else float(norm_unit_cost),
                     selling_price=item.selling_price,
-                    current_stock=float(qty),
-                    unit=item.unit.strip(),
+                    current_stock=float(initial_stock_dec),
+                    unit=new_prod_unit,
                     reorder_level=10,
                     is_active=True,
                     price_basis_quantity=float(basis_qty),
@@ -1273,7 +1360,8 @@ def confirm_and_update_stock(
             db.flush()
             saved_products.append(product)
 
-            line_amount_d = _line_amount_dec(item.line_amount, qty, item.purchase_price, item.paid_quantity, basis_qty)
+            rate_basis_qty = 1.0 if item_conversions else basis_qty
+            line_amount_d = _line_amount_dec(item.line_amount, qty, item.purchase_price, item.paid_quantity, rate_basis_qty)
             line_amount = float(line_amount_d)
             total_amount += line_amount_d
             total_units += float(qty)

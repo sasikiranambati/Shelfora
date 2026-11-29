@@ -70,22 +70,22 @@ export const Settings: React.FC<SettingsProps> = ({
   };
 
   return (
-    <div className="space-y-5 sm:space-y-6 max-w-2xl mx-auto min-w-0 font-sans pb-12">
+    <div className="w-full space-y-5 sm:space-y-6 max-w-2xl mx-auto min-w-0 font-sans pb-12">
       <PageHeader
         title={t('settings.title')}
         description={t('settings.description')}
       />
 
       {/* 1. Shop Profile Card */}
-      <div className="bg-white rounded-2xl p-5 border border-[#DDE9DF] shadow-card flex items-center gap-4">
-        <div className="w-14 h-14 rounded-xl bg-[#153D32] text-white flex items-center justify-center font-bold text-xl shadow-xs shrink-0">
-          <Store className="w-7 h-7 text-[#FAF8F2]" />
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#DDE9DF] shadow-card flex items-center gap-3.5 sm:gap-4 min-w-0">
+        <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-[#153D32] text-white flex items-center justify-center font-bold text-xl shadow-xs shrink-0">
+          <Store className="w-6 h-6 sm:w-7 sm:h-7 text-[#FAF8F2]" />
         </div>
         <div className="flex-1 min-w-0">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-[#153D32] bg-[#E7F3EE] px-2.5 py-0.5 rounded-full border border-[#23866A]/30">
+          <span className="inline-block max-w-full truncate text-[10px] font-bold uppercase tracking-wider text-[#153D32] bg-[#E7F3EE] px-2.5 py-0.5 rounded-full border border-[#23866A]/30">
             {t('settings.profileBadge')}
           </span>
-          <h2 className="text-xl font-black text-[#153D32] truncate mt-1">
+          <h2 className="text-lg sm:text-xl font-black text-[#153D32] truncate mt-1">
             {shopName}
           </h2>
           <p className="text-xs text-[#5E6C64] font-medium truncate">
@@ -102,25 +102,25 @@ export const Settings: React.FC<SettingsProps> = ({
 
         <button
           onClick={() => setIsLangModalOpen(true)}
-          className="w-full p-4 flex items-center justify-between hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
+          className="w-full p-4 flex items-center justify-between gap-3 hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
         >
-          <div className="flex items-center gap-3.5">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
               <Globe className="w-5 h-5 text-[#23866A]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm sm:text-base flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm sm:text-base flex flex-wrap items-center gap-2">
                 <span>{t('settings.language')}</span>
                 <span className="text-xs font-bold text-[#153D32] bg-[#E7F3EE] px-2 py-0.5 rounded-md border border-[#23866A]/30">
                   {currentLanguageMeta.nativeName}
                 </span>
               </p>
-              <p className="text-xs text-[#5E6C64] font-normal">
+              <p className="text-xs text-[#5E6C64] font-normal break-words">
                 {t('settings.languageSub')}
               </p>
             </div>
           </div>
-          <ChevronRight className="w-5 h-5 text-[#5E6C64] group-hover:translate-x-0.5 transition-transform" />
+          <ChevronRight className="w-5 h-5 text-[#5E6C64] shrink-0 group-hover:translate-x-0.5 transition-transform" />
         </button>
       </div>
 
@@ -129,32 +129,32 @@ export const Settings: React.FC<SettingsProps> = ({
         <div className="p-3.5 bg-[#FAF8F2] flex items-center justify-between border-b border-[#DDE9DF]">
           <span className="text-xs font-bold text-[#153D32] uppercase tracking-wider flex items-center gap-2">
             <Bell className="w-4 h-4 text-[#23866A]" />
-            Smart Notification Preferences
+            {t('settings.smartNotifTitle')}
           </span>
           {savingPrefs ? (
-            <span className="text-[11px] font-bold text-[#5E6C64]">Saving...</span>
+            <span className="text-[11px] font-bold text-[#5E6C64]">{t('settings.saving')}</span>
           ) : prefSuccess ? (
             <span className="text-[11px] font-bold text-[#23866A] flex items-center gap-1">
-              <Check className="w-3.5 h-3.5" /> Saved
+              <Check className="w-3.5 h-3.5" /> {t('settings.saved')}
             </span>
           ) : null}
         </div>
 
         {/* Inventory Notifications Toggle */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0">
               <Package className="w-4 h-4 text-[#23866A]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm">Inventory Alerts</p>
-              <p className="text-xs text-[#5E6C64]">Low stock, out of stock, and reorder warnings</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm">{t('settings.invAlertsTitle')}</p>
+              <p className="text-xs text-[#5E6C64] break-words">{t('settings.invAlertsDesc')}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => handleTogglePref('inventory_alerts')}
-            className={`w-11 h-6 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
+            className={`w-11 h-6 shrink-0 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
               prefs.inventory_alerts ? 'bg-[#23866A]' : 'bg-[#DDE9DF]'
             }`}
           >
@@ -167,20 +167,20 @@ export const Settings: React.FC<SettingsProps> = ({
         </div>
 
         {/* Sales Notifications Toggle */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0">
               <TrendingUp className="w-4 h-4 text-[#23866A]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm">Sales Insights & Summaries</p>
-              <p className="text-xs text-[#5E6C64]">Daily revenue summary and significant sales trends</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm">{t('settings.salesAlertsTitle')}</p>
+              <p className="text-xs text-[#5E6C64] break-words">{t('settings.salesAlertsDesc')}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => handleTogglePref('sales_alerts')}
-            className={`w-11 h-6 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
+            className={`w-11 h-6 shrink-0 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
               prefs.sales_alerts ? 'bg-[#23866A]' : 'bg-[#DDE9DF]'
             }`}
           >
@@ -193,20 +193,20 @@ export const Settings: React.FC<SettingsProps> = ({
         </div>
 
         {/* System Notifications Toggle */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-[#FAF8F2] text-[#252D29] flex items-center justify-center shrink-0">
               <Layers className="w-4 h-4 text-[#153D32]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm">System & Invoice Confirmations</p>
-              <p className="text-xs text-[#5E6C64]">Invoice scanning progress and batch updates</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm">{t('settings.systemAlertsTitle')}</p>
+              <p className="text-xs text-[#5E6C64] break-words">{t('settings.systemAlertsDesc')}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => handleTogglePref('system_alerts')}
-            className={`w-11 h-6 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
+            className={`w-11 h-6 shrink-0 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
               prefs.system_alerts ? 'bg-[#23866A]' : 'bg-[#DDE9DF]'
             }`}
           >
@@ -219,20 +219,20 @@ export const Settings: React.FC<SettingsProps> = ({
         </div>
 
         {/* Push Notifications Toggle */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0">
               <Smartphone className="w-4 h-4 text-[#23866A]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm">Mobile Push Notifications</p>
-              <p className="text-xs text-[#5E6C64]">Deliver high-priority alerts directly to your mobile device</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm">{t('settings.pushAlertsTitle')}</p>
+              <p className="text-xs text-[#5E6C64] break-words">{t('settings.pushAlertsDesc')}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => handleTogglePref('push_enabled')}
-            className={`w-11 h-6 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
+            className={`w-11 h-6 shrink-0 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
               prefs.push_enabled ? 'bg-[#23866A]' : 'bg-[#DDE9DF]'
             }`}
           >
@@ -253,34 +253,34 @@ export const Settings: React.FC<SettingsProps> = ({
 
         <button
           onClick={() => setActivePage('scanner')}
-          className="w-full p-4 flex items-center justify-between hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
+          className="w-full p-4 flex items-center justify-between gap-3 hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
         >
-          <div className="flex items-center gap-3.5">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[#FBF4E7] text-[#D6AE62] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
               <ScanLine className="w-5 h-5 text-[#A07828]" />
             </div>
-            <div>
-              <p className="font-bold text-[#252D29] text-sm sm:text-base">Invoice Intelligence Scanner</p>
-              <p className="text-xs text-[#5E6C64] font-normal">Extract supplier invoices & auto-update shelves</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-bold text-[#252D29] text-sm sm:text-base">{t('settings.scannerToolTitle')}</p>
+              <p className="text-xs text-[#5E6C64] font-normal break-words">{t('settings.scannerToolDesc')}</p>
             </div>
           </div>
-          <ChevronRight className="w-5 h-5 text-[#5E6C64] group-hover:translate-x-0.5 transition-transform" />
+          <ChevronRight className="w-5 h-5 text-[#5E6C64] shrink-0 group-hover:translate-x-0.5 transition-transform" />
         </button>
 
         <button
           onClick={() => setActivePage('insights')}
-          className="w-full p-4 flex items-center justify-between hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
+          className="w-full p-4 flex items-center justify-between gap-3 hover:bg-[#FAF8F2]/60 text-left transition-colors cursor-pointer group"
         >
-          <div className="flex items-center gap-3.5">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
               <Sliders className="w-5 h-5 text-[#23866A]" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <p className="font-bold text-[#252D29] text-sm sm:text-base">{t('insights.title')}</p>
-              <p className="text-xs text-[#5E6C64] font-normal">{t('insights.description')}</p>
+              <p className="text-xs text-[#5E6C64] font-normal break-words">{t('insights.description')}</p>
             </div>
           </div>
-          <ChevronRight className="w-5 h-5 text-[#5E6C64] group-hover:translate-x-0.5 transition-transform" />
+          <ChevronRight className="w-5 h-5 text-[#5E6C64] shrink-0 group-hover:translate-x-0.5 transition-transform" />
         </button>
       </div>
 
@@ -290,32 +290,32 @@ export const Settings: React.FC<SettingsProps> = ({
           {t('settings.helpInfo')}
         </div>
 
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[#E7F3EE] text-[#153D32] flex items-center justify-center shrink-0">
               <PhoneCall className="w-5 h-5 text-[#23866A]" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <p className="font-bold text-[#252D29] text-sm sm:text-base">{t('settings.supportLine')}</p>
-              <p className="text-xs text-[#5E6C64] font-normal">Toll-free 24/7 hotline: 1800-SHELFORA</p>
+              <p className="text-xs text-[#5E6C64] font-normal break-words">{t('settings.supportDesc')}</p>
             </div>
           </div>
-          <span className="text-xs font-bold text-[#153D32] bg-[#E7F3EE] px-3 py-1 rounded-xl border border-[#23866A]/30">
-            24/7 Support
+          <span className="text-xs font-bold text-[#153D32] bg-[#E7F3EE] px-3 py-1 rounded-xl border border-[#23866A]/30 shrink-0">
+            {t('settings.supportBadge')}
           </span>
         </div>
 
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
+        <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[#FAF8F2] text-[#252D29] flex items-center justify-center shrink-0">
               <Info className="w-5 h-5 text-[#23866A]" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <p className="font-bold text-[#252D29] text-sm sm:text-base">{t('settings.appVersion')}</p>
-              <p className="text-xs text-[#5E6C64] font-normal">Shelfora Grocery Intelligence Platform v2.0 (Multi-Language)</p>
+              <p className="text-xs text-[#5E6C64] font-normal break-words">{t('settings.appDesc')}</p>
             </div>
           </div>
-          <span className="text-xs font-bold text-[#5E6C64] bg-[#FAF8F2] px-3 py-1 rounded-xl border border-[#DDE9DF]">
+          <span className="text-xs font-bold text-[#5E6C64] bg-[#FAF8F2] px-3 py-1 rounded-xl border border-[#DDE9DF] shrink-0">
             v2.0.0
           </span>
         </div>

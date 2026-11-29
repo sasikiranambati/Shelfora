@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 
 from api import deps
+from core.config import settings
 from db.models.user import User
 from db.models.shop import Shop
 from db.models.shop_member import ShopMember, ShopRole
@@ -21,11 +22,31 @@ from schemas.invoice import (
 )
 from services import invoice as invoice_service
 from services.forecasting import invalidate_forecast_cache
+from services.grocery_ocr.excel.storage_manager import WorkbookStorageManager
 from services.ocr import OcrUnavailableError
 from services.grocery_ocr.exceptions import GroceryOCRError
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_INVOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+async def _read_bounded_upload(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Uploaded invoice file exceeds {max_bytes // (1024 * 1024)} MB limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 def get_user_shop_or_raise(db: Session, user: User):
     shop = deps.get_user_accessible_shop(db, user)
@@ -41,15 +62,18 @@ async def extract_invoice(
     *,
     db: Session = Depends(deps.get_db),
     file: UploadFile = File(...),
-    current_user: User = Depends(deps.get_current_user),
+    auth_context: tuple[Shop, ShopMember] = Depends(
+        deps.require_roles([ShopRole.OWNER.value, ShopRole.MANAGER.value])
+    ),
 ) -> Any:
     """
     Extract line items, quantities, prices, and supplier metadata from an uploaded invoice (PDF, image or text).
     Reconstructs the table from OCR/PDF word positions, validates quantity × rate against the line amount,
     matches inventory and reports the external MRP lookup status per line. Stock is not changed here.
+    Restricted to Owner and Manager roles.
     """
-    user_shop = get_user_shop_or_raise(db, current_user)
-    content = await file.read()
+    user_shop, _ = auth_context
+    content = await _read_bounded_upload(file, settings.MAX_INVOICE_UPLOAD_BYTES)
     try:
         return await run_in_threadpool(
             invoice_service.extract_invoice_from_bytes,
@@ -116,19 +140,32 @@ def confirm_invoice(
 @router.get("/{invoice_id}/excel")
 def download_invoice_excel(
     invoice_id: str,
-    current_user: User = Depends(deps.get_current_user),
+    auth_context: tuple[Shop, ShopMember] = Depends(
+        deps.require_roles([ShopRole.OWNER.value, ShopRole.MANAGER.value])
+    ),
 ) -> Any:
     """
     Download the genuine .xlsx workbook generated during invoice extraction.
     Contains: Raw Invoice, Grocery Items, Review Required, and OCR Audit worksheets.
+    Enforces Owner/Manager role and shop ownership verification (prevents IDOR).
     """
+    user_shop, _ = auth_context
+    if not _INVOICE_ID_RE.fullmatch(invoice_id or ""):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid invoice identifier.",
+        )
     safe_inv = re.sub(r"[^\w\-]", "_", invoice_id)
-    search_dirs = [
+    search_dirs = []
+    env_invoice_dir = (os.environ.get("INVOICE_UPLOAD_DIR") or "").strip()
+    if env_invoice_dir:
+        search_dirs.append(Path(env_invoice_dir))
+    search_dirs.extend([
         Path("backend/uploads/invoices"),
         Path("uploads/invoices"),
         Path(tempfile.gettempdir()) / "shoppulse_invoices",
         Path("storage/invoices"),
-    ]
+    ])
     candidates: list[Path] = []
     for s_dir in search_dirs:
         if s_dir.exists():
@@ -146,6 +183,12 @@ def download_invoice_excel(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Excel workbook for invoice '{invoice_id}' not found.",
+        )
+    owner_shop_id = WorkbookStorageManager.get_workbook_shop_id(str(path))
+    if not owner_shop_id or owner_shop_id != str(user_shop.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to download this invoice workbook.",
         )
     return FileResponse(
         path=str(path),

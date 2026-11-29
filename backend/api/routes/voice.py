@@ -1,8 +1,7 @@
 import base64
 from typing import Any, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Header
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.orm import Session
-import jwt
 
 from api import deps
 from core.config import settings
@@ -13,10 +12,9 @@ from schemas.voice import (
     VoiceProcessResponse,
     VoiceStatusResponse,
 )
-from services import shop as shop_service
 from services.speech import get_speech_service
 from services.voice_parser import extract_items_from_transcript
-from services.inventory_matcher import match_items_to_inventory, to_candidate
+from services.inventory_matcher import match_items_to_inventory
 
 router = APIRouter()
 
@@ -35,44 +33,66 @@ SUPPORTED_LANGUAGES = [
     {"code": "as-IN", "name": "Assamese", "nativeName": "অসমীয়া"},
 ]
 
-def get_optional_current_user(db: Session, token: Optional[str]) -> Optional[User]:
-    """Helper to retrieve user if a valid bearer token is provided, without failing if absent."""
-    if not token:
-        return None
-    try:
-        clean_token = token.replace("Bearer ", "").strip()
-        payload = jwt.decode(clean_token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id = payload.get("sub")
-        if user_id:
-            import uuid
-            return db.query(User).filter(User.id == uuid.UUID(user_id)).first()
-    except Exception:
-        return None
-    return None
-
 def resolve_catalog_products(
     db: Session,
-    current_user: Optional[User],
-    custom_products: Optional[List[Any]] = None
+    current_user: User,
 ) -> List[Any]:
     """
-    Resolves product catalog:
-    1. If user is authenticated with an accessible shop profile, fetch only that shop's live products from DB.
-    2. If custom_products are provided in the payload (e.g. from frontend active inventory or tests), use them.
-    3. If unauthenticated, fallback to custom_products or empty list. NEVER fall back to another shop's records.
+    Resolves product catalog strictly from the authenticated user's accessible shop.
+    Rejects users without an accessible shop profile and never accepts client-injected pricing catalogs.
     """
-    if current_user:
-        user_shop = deps.get_user_accessible_shop(db, current_user)
-        if user_shop:
-            return db.query(Product).filter(
-                Product.shop_id == user_shop.id,
-                Product.is_active.is_(True)
-            ).all()
+    user_shop = deps.get_user_accessible_shop(db, current_user)
+    if not user_shop:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="User must create a shop profile before using Voice-to-Bill.",
+        )
+    return db.query(Product).filter(
+        Product.shop_id == user_shop.id,
+        Product.is_active.is_(True)
+    ).all()
 
-    if custom_products:
-        return custom_products
 
-    return []
+_ALLOWED_AUDIO_MIME_TYPES = {
+    "audio/webm",
+    "audio/wav",
+    "audio/wave",
+    "audio/x-wav",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/flac",
+    "video/webm",
+}
+
+
+def _validate_audio_mime(content_type: Optional[str]) -> str:
+    base_mime = (content_type or "audio/webm").split(";", 1)[0].strip().lower()
+    if base_mime not in _ALLOWED_AUDIO_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Unsupported audio media type: '{base_mime}'.",
+        )
+    return base_mime
+
+
+async def _read_bounded_audio(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Audio upload exceeds {max_bytes // (1024 * 1024)} MB limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 @router.get("/status", response_model=VoiceStatusResponse)
 def get_voice_status() -> Any:
@@ -96,15 +116,16 @@ def get_voice_status() -> Any:
 async def process_voice_bill(
     request: VoiceProcessRequest,
     db: Session = Depends(deps.get_db),
-    authorization: Optional[str] = Header(None),
+    current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """
-    End-to-End Voice-to-Bill Pipeline:
+    End-to-End Voice-to-Bill Pipeline (authenticated shop members only):
     1. Speech-to-Text via configured provider (MockSpeechService or SarvamSpeechService).
     2. Natural Language Extraction of items and quantities.
-    3. Inventory Matching against Shelfora product database.
+    3. Inventory Matching against the user's live Shelfora shop catalog.
     4. Categorization into matched, ambiguous, and unmatched items with pricing & stock checks.
     """
+    catalog = resolve_catalog_products(db, current_user=current_user)
     speech_service = get_speech_service()
 
     # Decode audio if provided as base64
@@ -115,7 +136,20 @@ async def process_voice_bill(
             raw_b64 = request.audio_base64
             if "," in raw_b64:
                 raw_b64 = raw_b64.split(",", 1)[1]
+            # Fast pre-check before decoding large strings
+            if len(raw_b64) > ((settings.MAX_VOICE_AUDIO_BYTES * 4) // 3) + 64:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Audio upload exceeds {settings.MAX_VOICE_AUDIO_BYTES // (1024 * 1024)} MB limit.",
+                )
             audio_bytes = base64.b64decode(raw_b64)
+            if len(audio_bytes) > settings.MAX_VOICE_AUDIO_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Audio upload exceeds {settings.MAX_VOICE_AUDIO_BYTES // (1024 * 1024)} MB limit.",
+                )
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -136,12 +170,8 @@ async def process_voice_bill(
             detail=f"Speech-to-Text processing failed: {str(e)}"
         )
 
-    # Step 2: Resolve product catalog first so multi-item segmentation can use catalog boundaries
+    # Step 2: Parse transcript into structured items using shop catalog
     transcript_text = stt_result.transcript or ""
-    current_user = get_optional_current_user(db, authorization)
-    catalog = resolve_catalog_products(db, current_user=current_user, custom_products=request.custom_products)
-
-    # Step 3: Parse transcript into structured items using catalog-aware segmentation & context resolution
     extracted_items = extract_items_from_transcript(
         transcript_text,
         catalog=catalog,
@@ -177,16 +207,17 @@ async def process_voice_audio_upload(
     simulation_text: Optional[str] = Form(None),
     language_code: Optional[str] = Form("en-IN"),
     db: Session = Depends(deps.get_db),
-    authorization: Optional[str] = Header(None),
+    current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """
-    Multipart form-data endpoint allowing direct browser audio recording upload.
+    Multipart form-data endpoint allowing direct browser audio recording upload (authenticated shop members only).
     """
+    catalog = resolve_catalog_products(db, current_user=current_user)
     audio_bytes = None
     content_type = "audio/webm"
     if file:
-        audio_bytes = await file.read()
-        content_type = file.content_type or "audio/webm"
+        content_type = _validate_audio_mime(file.content_type)
+        audio_bytes = await _read_bounded_audio(file, settings.MAX_VOICE_AUDIO_BYTES)
 
     speech_service = get_speech_service()
     stt_result = await speech_service.transcribe(
@@ -197,9 +228,6 @@ async def process_voice_audio_upload(
     )
 
     transcript_text = stt_result.transcript or ""
-    current_user = get_optional_current_user(db, authorization)
-    catalog = resolve_catalog_products(db, current_user=current_user, custom_products=None)
-
     extracted_items = extract_items_from_transcript(transcript_text, catalog=catalog)
     matched, ambiguous, unmatched, subtotal, tax, total = match_items_to_inventory(
         extracted_items=extracted_items,

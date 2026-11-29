@@ -155,7 +155,11 @@ class AdaptiveImageProcessor(IImageProcessor):
             mean_val, std_val = cv2.meanStdDev(gray)
             mean_lum = float(mean_val[0][0])
             std_lum = float(std_val[0][0])
-            is_low_contrast = std_lum < 40.0
+            p_low, p_high = np.percentile(gray, [0.5, 99.5])
+            dynamic_range = float(p_high - p_low)
+            # Clean dark-on-white pages often have std_lum < 40 because >95% of pixels are white paper
+            # (meaning p2..p98 are all paper). Use 0.5..99.5 percentiles to measure true ink-to-paper contrast.
+            is_low_contrast = std_lum < 40.0 and dynamic_range < 140.0
 
             if is_low_contrast:
                 # Faded invoice or dim photo: apply CLAHE

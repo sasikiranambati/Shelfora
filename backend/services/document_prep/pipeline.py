@@ -353,7 +353,15 @@ def prepare_page(
                 # keep the geometrically corrected page unless it is clearly worse.
                 if scores["corrected"]["score"] >= scores["original"]["score"] * (1 - config.variant_ocr_margin) - 2:
                     best = "corrected"
-            if best != final_default and scores[best]["score"] > base_score * (1 + config.variant_ocr_margin) + 2:
+            # Do not keep an enhanced variant when the unenhanced corrected page actually read better.
+            corrected_beat_enhanced = (
+                final_default == "enhanced"
+                and best == "corrected"
+                and scores[best]["score"] > base_score + 2
+            )
+            if corrected_beat_enhanced or (
+                best != final_default and scores[best]["score"] > base_score * (1 + config.variant_ocr_margin) + 2
+            ):
                 recommended = best
                 selection["chosen"] = best
                 selection["reason"] = (f"\"{VARIANT_LABELS[best]}\" read better than \"{VARIANT_LABELS[final_default]}\" "
