@@ -86,13 +86,17 @@ class AdaptiveImageProcessor(IImageProcessor):
 
         debug_dir = self._get_debug_dir()
 
+        pil_img: Optional[Image.Image] = None
         try:
             # 1. Load image and correct EXIF orientation (mobile cameras)
-            pil_img = Image.open(io.BytesIO(image_bytes))
+            with Image.open(io.BytesIO(image_bytes)) as opened:
+                opened.load()
+                pil_img = opened.copy()
             orig_w, orig_h = pil_img.size
             try:
                 transposed = ImageOps.exif_transpose(pil_img)
-                if transposed is not pil_img:
+                if transposed is not None and transposed is not pil_img:
+                    pil_img.close()
                     pil_img = transposed
                     steps.append("exif_orientation_correction")
             except Exception as e:
@@ -100,19 +104,30 @@ class AdaptiveImageProcessor(IImageProcessor):
 
             # Flatten alpha transparency onto pure white
             if pil_img.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGBA", pil_img.size, (255, 255, 255, 255))
-                if pil_img.mode == "P":
-                    pil_img = pil_img.convert("RGBA")
-                elif pil_img.mode == "LA":
-                    pil_img = pil_img.convert("RGBA")
-                composed = Image.alpha_composite(bg, pil_img)
-                pil_img = composed.convert("RGB")
+                rgba = pil_img.convert("RGBA") if pil_img.mode in ("P", "LA") else pil_img
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                try:
+                    composed = Image.alpha_composite(bg, rgba)
+                    rgb_img = composed.convert("RGB")
+                    composed.close()
+                finally:
+                    bg.close()
+                    if rgba is not pil_img:
+                        rgba.close()
+                pil_img.close()
+                pil_img = rgb_img
                 steps.append("flatten_alpha_to_white")
             elif pil_img.mode != "RGB":
-                pil_img = pil_img.convert("RGB")
+                rgb_img = pil_img.convert("RGB")
+                pil_img.close()
+                pil_img = rgb_img
 
-            # Convert to OpenCV BGR array
-            cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            # Convert to OpenCV BGR array and immediately release Pillow image
+            rgb_arr = np.asarray(pil_img)
+            cv_img = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+            del rgb_arr
+            pil_img.close()
+            pil_img = None
 
             if debug_dir:
                 p = debug_dir / f"{ts}_01_original.png"
@@ -138,8 +153,9 @@ class AdaptiveImageProcessor(IImageProcessor):
             if scaled:
                 steps.append(f"rescale_{cv_img.shape[1]}x{cv_img.shape[0]}")
 
-            # Convert to single-channel Grayscale for contrast/noise processing
+            # Convert to single-channel Grayscale and drop 3-channel BGR buffer before heavy filters
             gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+            del cv_img
 
             # 3.5 Illumination Normalization (Shadow removal for mobile camera photos)
             gray, ill_normalized = self.normalize_illumination(gray)
@@ -196,6 +212,7 @@ class AdaptiveImageProcessor(IImageProcessor):
 
             processed_bytes = encoded_png.tobytes()
             proc_h, proc_w = gray.shape[:2]
+            del encoded_png, gray
 
             if debug_dir:
                 p = debug_dir / f"{ts}_04_preprocessed.png"
@@ -223,6 +240,9 @@ class AdaptiveImageProcessor(IImageProcessor):
         except Exception as exc:
             logger.error("Adaptive image preprocessing failed: %s", exc)
             raise ImageProcessingError(f"Image preprocessing failed: {exc}", details={"error": str(exc)})
+        finally:
+            if pil_img is not None:
+                pil_img.close()
 
     def deskew(self, image_bytes: bytes) -> Tuple[bytes, float]:
         """Detects and corrects document skew returning (deskewed_bytes, angle_degrees)."""

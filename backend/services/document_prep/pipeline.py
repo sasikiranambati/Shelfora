@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional
 import cv2
 import numpy as np
 
+from core.memory_diagnostics import log_memory_stage
 from services.document_prep import analysis as an
 from services.document_prep.config import DocumentPrepConfig, default_config
 from services.document_prep.document_detector import DocumentDetection, detect_document, warp_document
@@ -150,17 +151,27 @@ def prepare_page(
         variant_ocr_fn = None
 
     # ---- 1. Load + EXIF -----------------------------------------------------------------
+    log_memory_stage(logger, "prepare_page_start", level=logging.DEBUG, input_bytes=len(data))
     s = time.perf_counter()
     loaded = load_image(data, filename, config)
     original = cv2.cvtColor(loaded.rgb, cv2.COLOR_RGB2BGR)
+    source_mime = loaded.mime_type
+    exif_orientation = loaded.exif_orientation
+    exif_applied = loaded.exif_applied
+    original_size = list(loaded.original_size)
+    working_size = list(loaded.size)
+    decoded_scale = loaded.decoded_scale
+    loaded_notes = loaded.notes
+    del loaded
     tick("load", s)
-    exif_name = EXIF_ORIENTATION_NAMES.get(loaded.exif_orientation or 0, "missing")
+    log_memory_stage(logger, "prepare_page_loaded", level=logging.DEBUG, w=working_size[0], h=working_size[1])
+    exif_name = EXIF_ORIENTATION_NAMES.get(exif_orientation or 0, "missing")
     steps.append(_step(
-        "exif_orientation", loaded.exif_applied,
-        f"EXIF orientation {loaded.exif_orientation} ({exif_name}) applied once" if loaded.exif_applied
-        else ("No EXIF orientation metadata" if not loaded.exif_orientation else "EXIF says the photo is already upright"),
-        exif_orientation=loaded.exif_orientation, original_size=list(loaded.original_size),
-        working_size=list(loaded.size), decoded_scale=loaded.decoded_scale, notes=loaded.notes))
+        "exif_orientation", exif_applied,
+        f"EXIF orientation {exif_orientation} ({exif_name}) applied once" if exif_applied
+        else ("No EXIF orientation metadata" if not exif_orientation else "EXIF says the photo is already upright"),
+        exif_orientation=exif_orientation, original_size=original_size,
+        working_size=working_size, decoded_scale=decoded_scale, notes=loaded_notes))
 
     # ---- 1b. Native-resolution denoise for dark, grainy photos ------------------------------
     s = time.perf_counter()
@@ -286,6 +297,9 @@ def prepare_page(
     }
     quality_before = assess_quality(original, input_analysis, region_mask=region_mask, geometry=geometry)
     quality_corrected = assess_quality(corrected, corrected_analysis)
+    del region_mask, page, working, input_analysis
+    if corrected is not page_analysis_source if False else False:  # keep references clean
+        pass
     tick("quality", s)
 
     # ---- 6. Enhancement ----------------------------------------------------------------
@@ -305,6 +319,7 @@ def prepare_page(
             ok2, why2 = enhancement_is_safe(res2.verification)
             if ok2:
                 res, ok, why = res2, ok2, f"{why}; reduced to gentle enhancement"
+            del res2
         if len(res.steps) <= 1:
             enhancement_meta = {"applied": False, "reason": "Photo is already clear; no enhancement needed"}
         elif ok:
@@ -320,8 +335,10 @@ def prepare_page(
         else:
             enhancement_meta = {"applied": False, "rejected_reason": why, "verification": res.verification}
             warnings.append(f"Enhancement was not used because it would damage the text ({why}).")
+        del res
     else:
         enhancement_meta = {"applied": False, "reason": "Disabled by user"}
+    del corrected_analysis, page_analysis
     difficult = quality_before.grade in ("NEEDS_ENHANCEMENT", "POOR", "UNREADABLE") or quality_corrected.grade in (
         "NEEDS_ENHANCEMENT", "POOR")
     if enhanced is not None and difficult:
@@ -412,7 +429,7 @@ def prepare_page(
     timings["total"] = round((time.perf_counter() - t0) * 1000.0, 1)
     metadata = {
         "filename": filename,
-        "source_mime": loaded.mime_type,
+        "source_mime": source_mime,
         "steps": steps,
         "orientation": {
             "auto_rotation_cw": rotation,
@@ -452,6 +469,7 @@ def prepare_page(
         "timings_ms": timings,
         "ocr_evidence_used": bool(use_ocr),
     }
+    log_memory_stage(logger, "prepare_page_done", variants=len(variants), total_ms=timings["total"])
     return PreparedPage(variants=variants, recommended_variant=recommended, metadata=to_jsonable(metadata))
 
 

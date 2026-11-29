@@ -99,8 +99,38 @@ def native_denoise_for_dark_photo(img: np.ndarray) -> Tuple[np.ndarray, Optional
 
 def correct_illumination(gray: np.ndarray, char_h: float) -> np.ndarray:
     bg = estimate_background(gray, kernel=_odd(max(15, char_h * 2.5)))
-    out = gray.astype(np.float32) / bg.astype(np.float32) * 245.0
-    return np.clip(out, 0, 255).astype(np.uint8)
+    bg_f = bg.astype(np.float32)
+    del bg
+    np.maximum(bg_f, 1.0, out=bg_f)
+    out_f = gray.astype(np.float32)
+    out_f /= bg_f
+    del bg_f
+    out_f *= 245.0
+    np.clip(out_f, 0, 255, out=out_f)
+    res = out_f.astype(np.uint8)
+    del out_f
+    return res
+
+
+def selective_unsharp(gray: np.ndarray, sigma: float, amount: float, text_region: np.ndarray) -> np.ndarray:
+    g = gray.astype(np.float32)
+    blurred = cv2.GaussianBlur(g, (0, 0), sigma)
+    diff = g - blurred
+    del blurred
+    diff *= amount
+    diff += g
+    np.clip(diff, 0, 255, out=diff)
+    w = cv2.GaussianBlur((text_region > 0).astype(np.float32), (0, 0), 2.0)
+    # In-place blend: g * (1 - w) + diff * w == g + w * (diff - g)
+    diff -= g
+    diff *= w
+    del w
+    g += diff
+    del diff
+    np.clip(g, 0, 255, out=g)
+    res = g.astype(np.uint8)
+    del g
+    return res
 
 
 def contrast_stretch(gray: np.ndarray, text_mask_full: Optional[np.ndarray]) -> Tuple[np.ndarray, Dict[str, float]]:
@@ -116,14 +146,6 @@ def contrast_stretch(gray: np.ndarray, text_mask_full: Optional[np.ndarray]) -> 
     # Keep paper slightly below pure white so faint marks above the paper level are not erased
     lut = np.where(np.arange(256) >= paper, np.minimum(255, 245 + (np.arange(256) - paper) * 0.5), lut)
     return cv2.LUT(gray, lut.astype(np.uint8)), {"ink": round(ink, 1), "paper": round(paper, 1), "applied": 1.0}
-
-
-def selective_unsharp(gray: np.ndarray, sigma: float, amount: float, text_region: np.ndarray) -> np.ndarray:
-    g = gray.astype(np.float32)
-    blurred = cv2.GaussianBlur(g, (0, 0), sigma)
-    sharp = np.clip(g + amount * (g - blurred), 0, 255)
-    w = cv2.GaussianBlur((text_region > 0).astype(np.float32), (0, 0), 2.0)
-    return np.clip(g * (1 - w) + sharp * w, 0, 255).astype(np.uint8)
 
 
 def small_mark_count(analysis: TextAnalysis, ref_char_height: Optional[float] = None) -> int:
@@ -230,13 +252,21 @@ def plan_and_enhance(
         amount = float(np.clip(0.4 + (1.5 - min(lap, 1.5)) * 0.4, 0.4, 0.9))
         region = cv2.dilate(text_full, np.ones((5, 5), np.uint8))
         gray = selective_unsharp(gray, sigma, amount, region)
+        del region
         steps.append(EnhancementStep(
             "selective_sharpen", f"moderate blur (edge ratio {br:.3f}, laplacian {lap:.2f})",
             {"sigma": round(sigma, 2), "amount": round(amount, 2)}))
 
+    del a_now, text_full
+
     # Verification: characters and small marks must survive
     after = analyze_text(gray)
-    before_ref = analyze_text(cv2.resize(to_gray(img), (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_CUBIC)) if factor != 1.0 else a
+    if factor != 1.0:
+        resized_ref = cv2.resize(to_gray(img), (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_CUBIC)
+        before_ref = analyze_text(resized_ref)
+        del resized_ref
+    else:
+        before_ref = a
     verification = {
         "chars_before": float(before_ref.n_chars),
         "chars_after": float(after.n_chars),
@@ -245,6 +275,7 @@ def plan_and_enhance(
         "ink_contrast_before": round(before_ref.ink_contrast, 3),
         "ink_contrast_after": round(after.ink_contrast, 3),
     }
+    del before_ref, after
     return EnhancementResult(gray, steps, verification, upscale_factor=factor)
 
 

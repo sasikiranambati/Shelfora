@@ -49,8 +49,8 @@ class DocumentPrepConfig:
         default_factory=lambda: frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"})
     )
     # Longest side used for all processing; larger photos are decoded at reduced scale.
-    # The existing OCR pipeline downsizes anything above 3600 px, so there is no gain above this.
-    working_max_side: int = _env_int("DOC_PREP_WORKING_MAX_SIDE", 3400)
+    # Keep production slightly tighter (2600 px) to cut intermediate float32/BGR buffers ~42% inside 512 MB containers.
+    working_max_side: int = _env_int("DOC_PREP_WORKING_MAX_SIDE", 2600 if _IS_PRODUCTION else 3400)
     # Longest side used for analysis-only steps (orientation, document detection)
     analysis_max_side: int = 1400
 
@@ -66,7 +66,7 @@ class DocumentPrepConfig:
     max_text_outside_quad_fraction: float = 0.02
 
     # ---- Output ---------------------------------------------------------------
-    output_max_side: int = 3400
+    output_max_side: int = _env_int("DOC_PREP_OUTPUT_MAX_SIDE", 2600 if _IS_PRODUCTION else 3400)
     target_char_height_px: int = 30  # cap height Tesseract reads best (roughly 20-40 px)
     pdf_dpi: int = 300  # the existing OCR pipeline rasterises PDFs at 300 DPI
     max_pages_per_session: int = _env_int("DOC_PREP_MAX_PAGES", 10)

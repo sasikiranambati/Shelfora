@@ -8,7 +8,11 @@ RUN npm ci --omit=dev --ignore-scripts
 FROM python:3.12-slim-bookworm AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_THREAD_LIMIT=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    OPENCV_FOR_THREADS_NUM=1
 
 # Minimal native libraries needed by OpenCV / pypdfium2 / HEIC decoding
 RUN apt-get update \

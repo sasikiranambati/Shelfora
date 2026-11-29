@@ -13,6 +13,7 @@ import uuid
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
+from core.memory_diagnostics import log_memory_stage, release_memory
 from services.grocery_ocr.config import GroceryOCRConfig, default_config
 from services.grocery_ocr.excel.integrity_validator import ExcelIntegrityValidator
 from services.grocery_ocr.excel.storage_manager import WorkbookStorageManager
@@ -289,14 +290,23 @@ class InvoicePipeline:
                     ocr_pages = digital_doc.pages
                     ocr_doc = digital_doc
                 else:
-                    for page_idx, img_bytes in enumerate(page_images, start=1):
+                    for page_idx in range(1, len(page_images) + 1):
+                        img_bytes = page_images[page_idx - 1]
+                        # Release reference from page_images as soon as this page is picked up
+                        page_images[page_idx - 1] = b""
+                        log_memory_stage(logger, "before_page_ocr", page=page_idx, input_bytes=len(img_bytes))
                         # Preprocess image with adaptive OpenCV pipeline
                         prep_res = self.image_processor.preprocess(img_bytes)
+                        del img_bytes
                         # Recognize characters and extract word coordinates
                         ocr_page = self.ocr_engine.recognize(prep_res.processed_bytes, page_number=page_idx)
                         ocr_page = self._compare_fallback_segmentation(
                             prep_res.processed_bytes, page_idx, ocr_page, metadata)
+                        del prep_res
                         ocr_pages.append(ocr_page)
+                        log_memory_stage(logger, "after_page_ocr", page=page_idx, words=len(ocr_page.words))
+                        if len(page_images) > 1:
+                            release_memory(collect=True)
 
                     full_text = "\n\n".join(p.raw_text for p in ocr_pages)
                     avg_conf = (
@@ -599,6 +609,8 @@ class InvoicePipeline:
                 "Invoice pipeline finished for '%s': status=%s, items=%d",
                 filename, final_invoice.status, len(final_invoice.items)
             )
+            release_memory(collect=True)
+            log_memory_stage(logger, "ocr_pipeline_done", items=len(final_invoice.items))
             return final_invoice
 
         except (UnsupportedFileError, InvalidInvoiceError, FileValidationError) as err:

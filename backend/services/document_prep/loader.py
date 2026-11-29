@@ -130,75 +130,102 @@ def load_image(data: bytes, filename: Optional[str] = None, config: DocumentPrep
     if mime in ("image/heic", "image/heif") and not heif_supported():
         raise ImageInputError("HEIC photos cannot be read on this server. Please set the camera to JPG and retake.")
 
+    img: Optional[Image.Image] = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            img = Image.open(io.BytesIO(data))
-            if img.format not in PIL_FORMATS_ALLOWED:
-                raise ImageInputError("This image format is not supported.")
-            w, h = img.size
-            if w * h > config.max_input_pixels:
-                raise ImageInputError("The photo has too many pixels to process safely. Please use a smaller photo.")
-            if min(w, h) < config.min_input_side:
-                raise ImageInputError(
-                    f"The photo is too small ({w}x{h} pixels). Please retake it closer to the invoice."
-                )
-            notes = []
-            decoded_scale = 1.0
-            # Decode big JPEGs at 1/2, 1/4 ... scale directly; never below the working size.
-            if img.format in ("JPEG", "MPO") and max(w, h) > config.working_max_side * 2:
-                target = config.working_max_side
-                img.draft("RGB", (max(1, w * target // max(w, h)), max(1, h * target // max(w, h))))
-                decoded_scale = img.size[0] / float(w)
-                if decoded_scale < 1.0:
-                    notes.append(f"decoded at {decoded_scale:.2f} scale to limit memory")
-            img.load()
+            with Image.open(io.BytesIO(data)) as opened:
+                if opened.format not in PIL_FORMATS_ALLOWED:
+                    raise ImageInputError("This image format is not supported.")
+                src_format = opened.format
+                src_info = dict(opened.info)
+                w, h = opened.size
+                if w * h > config.max_input_pixels:
+                    raise ImageInputError("The photo has too many pixels to process safely. Please use a smaller photo.")
+                if min(w, h) < config.min_input_side:
+                    raise ImageInputError(
+                        f"The photo is too small ({w}x{h} pixels). Please retake it closer to the invoice."
+                    )
+                notes = []
+                decoded_scale = 1.0
+                # Decode big JPEGs at 1/2, 1/4 ... scale directly; never below the working size.
+                if opened.format in ("JPEG", "MPO") and max(w, h) > config.working_max_side * 2:
+                    target = config.working_max_side
+                    opened.draft("RGB", (max(1, w * target // max(w, h)), max(1, h * target // max(w, h))))
+                    decoded_scale = opened.size[0] / float(w)
+                    if decoded_scale < 1.0:
+                        notes.append(f"decoded at {decoded_scale:.2f} scale to limit memory")
+                opened.load()
+                img = opened.copy()
+                img.format = src_format
+                img.info.update(src_info)
     except ImageInputError:
         raise
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
         raise ImageInputError(f"The photo could not be read ({type(exc).__name__}). It may be damaged.") from exc
 
-    exif_orientation: Optional[int] = None
     try:
-        exif_orientation = int(img.getexif().get(0x0112) or 0) or None
-    except Exception:  # malformed EXIF must not block processing
-        exif_orientation = None
-
-    exif_applied = False
-    # HEIF: the decoder applies the stored rotation (irot/imir) itself and resets EXIF
-    # orientation to 1, keeping the camera's value in info["original_orientation"]. Record it,
-    # and do not rotate again.
-    if img.format == "HEIF":
-        original = img.info.get("original_orientation")
-        if original and int(original) != 1:
-            exif_orientation = int(original)
-            exif_applied = True
-            notes.append("orientation applied by the HEIF decoder")
-        elif exif_orientation == 1:
-            exif_orientation = None
-    if exif_orientation and exif_orientation != 1 and not exif_applied:
+        exif_orientation: Optional[int] = None
         try:
-            transposed = ImageOps.exif_transpose(img)
-            if transposed is not None and transposed is not img:
-                img = transposed
+            exif_orientation = int(img.getexif().get(0x0112) or 0) or None
+        except Exception:  # malformed EXIF must not block processing
+            exif_orientation = None
+
+        exif_applied = False
+        # HEIF: the decoder applies the stored rotation (irot/imir) itself and resets EXIF
+        # orientation to 1, keeping the camera's value in info["original_orientation"]. Record it,
+        # and do not rotate again.
+        if getattr(img, "format", None) == "HEIF":
+            original = img.info.get("original_orientation")
+            if original and int(original) != 1:
+                exif_orientation = int(original)
                 exif_applied = True
-        except Exception:
-            notes.append("EXIF orientation present but could not be applied; using pixels as stored")
+                notes.append("orientation applied by the HEIF decoder")
+            elif exif_orientation == 1:
+                exif_orientation = None
+        if exif_orientation and exif_orientation != 1 and not exif_applied:
+            try:
+                transposed = ImageOps.exif_transpose(img)
+                if transposed is not None and transposed is not img:
+                    img.close()
+                    img = transposed
+                    exif_applied = True
+            except Exception:
+                notes.append("EXIF orientation present but could not be applied; using pixels as stored")
 
-    # Flatten transparency onto white paper; normalise to RGB
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        img = Image.alpha_composite(bg, rgba).convert("RGB")
-    elif img.mode == "I;16" or img.mode == "I":
-        arr16 = np.asarray(img, dtype=np.float32)
-        arr8 = np.clip(arr16 / max(1.0, float(arr16.max())) * 255.0, 0, 255).astype(np.uint8)
-        img = Image.fromarray(arr8, "L").convert("RGB")
-    elif img.mode != "RGB":
-        img = img.convert("RGB")
+        # Flatten transparency onto white paper; normalise to RGB
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            img.close()
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            try:
+                composited = Image.alpha_composite(bg, rgba)
+            finally:
+                rgba.close()
+                bg.close()
+            rgb_img = composited.convert("RGB")
+            composited.close()
+            img = rgb_img
+        elif img.mode == "I;16" or img.mode == "I":
+            arr16 = np.asarray(img, dtype=np.float32)
+            max_val = max(1.0, float(arr16.max()))
+            arr8 = np.clip(arr16 / max_val * 255.0, 0, 255).astype(np.uint8)
+            del arr16
+            img.close()
+            l_img = Image.fromarray(arr8, "L")
+            del arr8
+            img = l_img.convert("RGB")
+            l_img.close()
+        elif img.mode != "RGB":
+            rgb_img = img.convert("RGB")
+            img.close()
+            img = rgb_img
 
-    rgb = np.array(img, dtype=np.uint8)
+        rgb = np.array(img, dtype=np.uint8)
+    finally:
+        if img is not None:
+            img.close()
     # Exact-size cap after decode (non-JPEG formats cannot be draft-decoded)
     longest = max(rgb.shape[:2])
     if longest > config.working_max_side:

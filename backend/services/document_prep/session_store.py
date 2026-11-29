@@ -38,6 +38,7 @@ import cv2
 import numpy as np
 from sqlalchemy.orm import Session
 
+from core.memory_diagnostics import heavy_ocr_slot, log_memory_stage, release_memory
 from db.models.document_prep_session import DocumentPrepPage, DocumentPrepSession
 from services.document_prep.config import DocumentPrepConfig, default_config
 
@@ -118,10 +119,19 @@ def _encode_and_write_variants(pdir: Path, variants: Dict[str, np.ndarray]) -> N
         if not ok:
             raise ValueError("Could not store processed page.")
         _write_atomic(pdir / f"{name}.png", enc.tobytes())
+        del enc
         prev = _resize_max(img, PREVIEW_MAX_SIDE)
-        _write_atomic(pdir / f"{name}.preview.jpg", cv2.imencode(".jpg", prev, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes())
+        ok_p, enc_p = cv2.imencode(".jpg", prev, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        del prev
+        if ok_p:
+            _write_atomic(pdir / f"{name}.preview.jpg", enc_p.tobytes())
+        del enc_p
         thumb = _resize_max(img, THUMB_MAX_SIDE)
-        _write_atomic(pdir / f"{name}.thumb.jpg", cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes())
+        ok_t, enc_t = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        del thumb
+        if ok_t:
+            _write_atomic(pdir / f"{name}.thumb.jpg", enc_t.tobytes())
+        del enc_t
 
 
 class SessionStore:
@@ -609,23 +619,38 @@ class SessionStore:
         entry: Dict[str, Any],
         *,
         db: Session,
+        expected_path: Optional[Path] = None,
     ) -> None:
         """Regenerate cached variant PNG/JPEGs onto local disk from DB-backed original bytes."""
         from services.document_prep.pipeline import PrepOptions, prepare_page
 
         pid = entry["page_id"]
-        data, _ = self.original_bytes(user_id, session_id, pid, db=db)
-        steps = {s.get("step"): s for s in (entry.get("metadata") or {}).get("steps", []) if isinstance(s, dict)}
-        auto_on = not (steps.get("orientation", {}).get("reason") == "turned off")
-        persp_on = not (steps.get("document_detection", {}).get("reason") == "turned off")
-        prepared = prepare_page(
-            data,
-            entry.get("filename"),
-            PrepOptions(auto_orientation=auto_on, perspective=persp_on),
-        )
-        pdir = self._page_dir(user_id, session_id, pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        _encode_and_write_variants(pdir, prepared.variants)
+        with self._lock(f"rehydrate:{session_id}:{pid}"):
+            if expected_path is not None and expected_path.is_file():
+                return
+            with heavy_ocr_slot(busy_detail="The scanner is busy regenerating page previews. Please try again in a moment."):
+                if expected_path is not None and expected_path.is_file():
+                    return
+                prepared = None
+                try:
+                    data, _ = self.original_bytes(user_id, session_id, pid, db=db)
+                    steps = {s.get("step"): s for s in (entry.get("metadata") or {}).get("steps", []) if isinstance(s, dict)}
+                    auto_on = not (steps.get("orientation", {}).get("reason") == "turned off")
+                    persp_on = not (steps.get("document_detection", {}).get("reason") == "turned off")
+                    prepared = prepare_page(
+                        data,
+                        entry.get("filename"),
+                        PrepOptions(auto_orientation=auto_on, perspective=persp_on),
+                    )
+                    del data
+                    pdir = self._page_dir(user_id, session_id, pid)
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    _encode_and_write_variants(pdir, prepared.variants)
+                finally:
+                    if prepared is not None:
+                        prepared.variants.clear()
+                        prepared = None
+                    release_memory(collect=True)
 
     def variant_image(
         self,
@@ -642,11 +667,15 @@ class SessionStore:
             raise SessionNotFound("Unknown page version.")
         path = self._page_dir(user_id, session_id, page_id) / f"{variant}.png"
         if not path.is_file() and db is not None:
-            self._rehydrate_variant_files(user_id, session_id, entry, db=db)
+            self._rehydrate_variant_files(user_id, session_id, entry, db=db, expected_path=path)
         img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if img is None:
             raise SessionNotFound("Page image is missing.")
-        return rotate_cw(img, entry.get("manual_rotation", 0)) if apply_rotation else img
+        if apply_rotation and int(entry.get("manual_rotation", 0)) % 360:
+            rotated = rotate_cw(img, entry.get("manual_rotation", 0))
+            del img
+            return rotated
+        return img
 
     def preview_jpeg(
         self,
@@ -664,14 +693,19 @@ class SessionStore:
         suffix = ".thumb.jpg" if size == "thumb" else ".preview.jpg"
         path = self._page_dir(user_id, session_id, page_id) / f"{variant}{suffix}"
         if not path.is_file() and db is not None:
-            self._rehydrate_variant_files(user_id, session_id, entry, db=db)
+            self._rehydrate_variant_files(user_id, session_id, entry, db=db, expected_path=path)
         if not path.is_file():
             raise SessionNotFound("Page image is missing.")
         data = path.read_bytes()
         rot = int(entry.get("manual_rotation", 0)) % 360
         if rot:
             img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
-            data = cv2.imencode(".jpg", rotate_cw(img, rot), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
+            rotated = rotate_cw(img, rot)
+            del img
+            ok, enc = cv2.imencode(".jpg", rotated, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            del rotated
+            data = enc.tobytes() if ok else data
+            del enc
         return data
 
     # ---- archive -----------------------------------------------------------------------------

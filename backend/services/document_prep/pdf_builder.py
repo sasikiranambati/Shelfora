@@ -24,7 +24,7 @@ import math
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -105,16 +105,18 @@ def _encode_image(img: np.ndarray, allow_jpeg: bool, flate_budget: int) -> Tuple
     return enc.tobytes(), {"ColorSpace": "/DeviceRGB", "BitsPerComponent": 8, "Filter": "/DCTDecode"}, "jpeg-rgb"
 
 
-def build_pdf(
-    images: Sequence[np.ndarray],
+def build_pdf_from_loader(
+    page_count: int,
+    image_loader: Callable[[int], np.ndarray],
     dpi: int = 300,
     title: Optional[str] = None,
     max_bytes: Optional[int] = None,
     allow_jpeg: bool = True,
 ) -> PdfResult:
-    if not images:
+    """Build a multi-page PDF lazily loading and releasing one page image at a time."""
+    if page_count <= 0:
         raise ValueError("At least one page is required to build a PDF.")
-    n = len(images)
+    n = page_count
     # Spread the size budget across pages; lossless unless a page would not fit.
     budget_total = max_bytes or 25 * 1024 * 1024
     flate_budget = int(budget_total * 0.9 / n / 2)  # streams are hex-encoded (2x) below
@@ -134,48 +136,52 @@ def build_pdf(
     # Object numbering: 1 catalog, 2 pages, 3 info, then 3 objects per page
     page_nums = [4 + i * 3 for i in range(n)]
     infos: List[PdfPageInfo] = []
-    for i, img in enumerate(images):
-        if img is None or img.size == 0:
-            raise ValueError(f"Page {i + 1} is empty.")
-        h, w = img.shape[:2]
-        # The existing OCR pipeline rasterises with pdfium at scale dpi/72 into a bitmap of
-        # ceil(page_size * scale) pixels.  A page of a whole number of points maps image pixels
-        # 1:1 onto that bitmap (no resampling) when the size works out exactly, so pages are
-        # padded right/bottom with paper colour (at most MAX_EXACT_PAD px) to such a size.
-        # Where no exact size is that close, the page keeps its own size; the renderer then
-        # resamples by a fraction of a pixel (dimensions still match).
-        tw, th = _exact_pixels(w, dpi), _exact_pixels(h, dpi)
-        exact = (tw - w) <= MAX_EXACT_PAD and (th - h) <= MAX_EXACT_PAD
-        if exact:
-            pad_w, pad_h = tw - w, th - h
-            if pad_w or pad_h:
-                img = cv2.copyMakeBorder(img, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=_paper_fill(img))
-            pw, ph = repr(tw * 72 // dpi), repr(th * 72 // dpi)
-        else:
-            pad_w = pad_h = 0
-            tw, th = w, h
-            pw, ph = repr(_nearest_page_points(w, dpi)), repr(_nearest_page_points(h, dpi))
-        stream, entries, encoding = _encode_image(img, allow_jpeg, flate_budget)
-        page_no, content_no, image_no = page_nums[i], page_nums[i] + 1, page_nums[i] + 2
-        content = f"q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q".encode("ascii")
-        write_obj(page_no, (
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] "
-            f"/Resources << /XObject << /Im0 {image_no} 0 R >> /ProcSet [/PDF /ImageB /ImageC] >> "
-            f"/Contents {content_no} 0 R >>").encode("ascii"))
-        write_obj(content_no, f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream")
-        # Image data is additionally ASCII-hex encoded. The existing OCR pipeline's PDF reader
-        # has a fallback that zlib-inflates every stream and scans it for text operators
-        # (BT ... (text) Tj ... ET); compressed pixel data can contain such byte patterns by
-        # chance and would then be mistaken for digital text. Hex text (0-9, A-F) can never
-        # inflate or contain those operators. Still lossless; costs ~2x stream size.
-        stream = stream.hex().upper().encode("ascii") + b">"
-        entries = dict(entries)
-        entries["Filter"] = f"[/ASCIIHexDecode {entries['Filter']}]"
-        dict_entries = " ".join(f"/{k} {v}" for k, v in entries.items())
-        write_obj(image_no, (
-            f"<< /Type /XObject /Subtype /Image /Width {tw} /Height {th} {dict_entries} /Length {len(stream)} >>\nstream\n"
-        ).encode("ascii") + stream + b"\nendstream")
-        infos.append(PdfPageInfo(i + 1, w, h, encoding, len(stream), pad_w, pad_h, exact))
+    for i in range(n):
+        img = image_loader(i)
+        work_img: Optional[np.ndarray] = None
+        stream: Optional[bytes] = None
+        hex_stream: Optional[bytes] = None
+        try:
+            if img is None or img.size == 0:
+                raise ValueError(f"Page {i + 1} is empty.")
+            h, w = img.shape[:2]
+            tw, th = _exact_pixels(w, dpi), _exact_pixels(h, dpi)
+            exact = (tw - w) <= MAX_EXACT_PAD and (th - h) <= MAX_EXACT_PAD
+            work_img = img
+            if exact:
+                pad_w, pad_h = tw - w, th - h
+                if pad_w or pad_h:
+                    work_img = cv2.copyMakeBorder(
+                        img, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=_paper_fill(img)
+                    )
+                pw, ph = repr(tw * 72 // dpi), repr(th * 72 // dpi)
+            else:
+                pad_w = pad_h = 0
+                tw, th = w, h
+                pw, ph = repr(_nearest_page_points(w, dpi)), repr(_nearest_page_points(h, dpi))
+            stream, entries, encoding = _encode_image(work_img, allow_jpeg, flate_budget)
+            page_no, content_no, image_no = page_nums[i], page_nums[i] + 1, page_nums[i] + 2
+            content = f"q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q".encode("ascii")
+            write_obj(page_no, (
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] "
+                f"/Resources << /XObject << /Im0 {image_no} 0 R >> /ProcSet [/PDF /ImageB /ImageC] >> "
+                f"/Contents {content_no} 0 R >>").encode("ascii"))
+            write_obj(content_no, f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream")
+            hex_stream = stream.hex().upper().encode("ascii") + b">"
+            stream = None
+            entries = dict(entries)
+            entries["Filter"] = f"[/ASCIIHexDecode {entries['Filter']}]"
+            dict_entries = " ".join(f"/{k} {v}" for k, v in entries.items())
+            header = (
+                f"<< /Type /XObject /Subtype /Image /Width {tw} /Height {th} {dict_entries} /Length {len(hex_stream)} >>\nstream\n"
+            ).encode("ascii")
+            write_obj(image_no, header + hex_stream + b"\nendstream")
+            infos.append(PdfPageInfo(i + 1, w, h, encoding, len(hex_stream), pad_w, pad_h, exact))
+        finally:
+            work_img = None
+            img = None
+            stream = None
+            hex_stream = None
 
     kids = " ".join(f"{p} 0 R" for p in page_nums)
     write_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
@@ -192,8 +198,28 @@ def build_pdf(
         out.write(f"{off:010d} 00000 n \n".encode("ascii"))
     out.write(f"trailer\n<< /Size {total + 1} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
     data = out.getvalue()
+    out.close()
     if max_bytes and len(data) > max_bytes:
         raise ValueError(
             f"The PDF would be {len(data) // (1024 * 1024)} MB, above the {max_bytes // (1024 * 1024)} MB limit. "
             "Remove a page or use fewer photos.")
     return PdfResult(data, infos, dpi)
+
+
+def build_pdf(
+    images: Sequence[np.ndarray],
+    dpi: int = 300,
+    title: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+    allow_jpeg: bool = True,
+) -> PdfResult:
+    if not images:
+        raise ValueError("At least one page is required to build a PDF.")
+    return build_pdf_from_loader(
+        len(images),
+        lambda idx: images[idx],
+        dpi=dpi,
+        title=title,
+        max_bytes=max_bytes,
+        allow_jpeg=allow_jpeg,
+    )

@@ -8,10 +8,19 @@ from pathlib import Path
 from typing import Tuple, Dict, Any, Optional
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from core.memory_diagnostics import log_memory_stage
+
 logger = logging.getLogger(__name__)
 
 WORKER_PATH = Path(__file__).resolve().parent / "ocr_worker.mjs"
 OCR_TIMEOUT_SECONDS = 90
+
+
+def _node_max_old_space_mb() -> int:
+    try:
+        return max(96, int(os.environ.get("OCR_NODE_MAX_OLD_SPACE_MB", "192")))
+    except (TypeError, ValueError):
+        return 192
 
 
 class OcrUnavailableError(RuntimeError):
@@ -29,46 +38,74 @@ def validate_and_preprocess_image(file_bytes: bytes) -> bytes:
     if not file_bytes:
         raise ValueError("Image file is empty.")
 
+    img: Optional[Image.Image] = None
     try:
-        img = Image.open(io.BytesIO(file_bytes))
-        img.load()
+        with Image.open(io.BytesIO(file_bytes)) as opened:
+            opened.load()
+            img = opened.copy()
     except (UnidentifiedImageError, OSError) as e:
         raise ValueError(f"Invalid or unreadable image file: {str(e)}")
 
-    # Smartphones often store portrait photos rotated with an EXIF orientation flag
     try:
-        img = ImageOps.exif_transpose(img)
-    except Exception as e:
-        logger.debug(f"EXIF transpose skipped: {e}")
+        # Smartphones often store portrait photos rotated with an EXIF orientation flag
+        try:
+            transposed = ImageOps.exif_transpose(img)
+            if transposed is not None and transposed is not img:
+                img.close()
+                img = transposed
+        except Exception as e:
+            logger.debug(f"EXIF transpose skipped: {e}")
 
-    # Flatten transparency onto white, then work in grayscale
-    if img.mode in ("RGBA", "LA", "P"):
-        img = img.convert("RGBA")
-        background = Image.new("RGBA", img.size, (255, 255, 255, 255))
-        img = Image.alpha_composite(background, img)
-    img = img.convert("L")
+        # Flatten transparency onto white, then work in grayscale
+        if img.mode in ("RGBA", "LA", "P"):
+            rgba = img.convert("RGBA")
+            img.close()
+            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            try:
+                composited = Image.alpha_composite(background, rgba)
+            finally:
+                rgba.close()
+                background.close()
+            img = composited
+        if img.mode != "L":
+            gray_img = img.convert("L")
+            img.close()
+            img = gray_img
 
-    w, h = img.size
-    max_dim = max(w, h)
-    # Low-res images need upscaling for small text; huge ones are downscaled for latency
-    if max_dim < 1600:
-        scale = min(3.0, 2400.0 / max_dim)
-        if scale > 1.0:
-            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
-    elif max_dim > 3600:
-        scale = 3000.0 / max_dim
-        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+        w, h = img.size
+        max_dim = max(w, h)
+        # Low-res images need upscaling for small text; huge ones are downscaled for latency
+        if max_dim < 1600:
+            scale = min(3.0, 2400.0 / max_dim)
+            if scale > 1.0:
+                resized = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+                img.close()
+                img = resized
+        elif max_dim > 3600:
+            scale = 3000.0 / max_dim
+            resized = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            img.close()
+            img = resized
 
-    # Plain min/max stretch only. Clipping histogram tails (autocontrast cutoff) or extra
-    # contrast boosts damage glyph edges because text is well under 1% of an invoice's pixels.
-    try:
-        img = ImageOps.autocontrast(img, cutoff=0)
-    except Exception as e:
-        logger.warning(f"Could not apply contrast stretch: {e}")
+        # Plain min/max stretch only. Clipping histogram tails (autocontrast cutoff) or extra
+        # contrast boosts damage glyph edges because text is well under 1% of an invoice's pixels.
+        try:
+            stretched = ImageOps.autocontrast(img, cutoff=0)
+            if stretched is not None and stretched is not img:
+                img.close()
+                img = stretched
+        except Exception as e:
+            logger.warning(f"Could not apply contrast stretch: {e}")
 
-    out_buf = io.BytesIO()
-    img.save(out_buf, format="PNG")
-    return out_buf.getvalue()
+        out_buf = io.BytesIO()
+        try:
+            img.save(out_buf, format="PNG")
+            return out_buf.getvalue()
+        finally:
+            out_buf.close()
+    finally:
+        if img is not None:
+            img.close()
 
 
 def _worker_env() -> Dict[str, str]:
@@ -119,39 +156,65 @@ def run_ocr_on_preprocessed_png(
         tmp_path = tmp_file.name
         tmp_file.write(png_bytes)
 
+    proc: Optional[subprocess.Popen[str]] = None
     try:
-        cmd = ["node", str(WORKER_PATH), tmp_path]
+        cmd = ["node", f"--max-old-space-size={_node_max_old_space_mb()}", str(WORKER_PATH), tmp_path]
         if psm_mode:
             cmd.append(str(psm_mode))
 
         effective_timeout = (
             max(1.0, float(timeout_seconds)) if timeout_seconds is not None else OCR_TIMEOUT_SECONDS
         )
+        log_memory_stage(logger, "before_ocr_worker", level=logging.DEBUG, input_bytes=len(png_bytes), psm=psm_mode)
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=effective_timeout,
-                check=False,
                 env=_worker_env(),
             )
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
         except FileNotFoundError:
             raise OcrUnavailableError("Node.js is not installed or not on PATH; it is required for backend OCR.")
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             raise OcrUnavailableError(f"OCR engine timed out after {effective_timeout:g}s.")
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        finally:
+            if proc is not None:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
 
-        if result.returncode != 0:
-            code, message = _parse_worker_error(result.stderr)
+        log_memory_stage(logger, "after_ocr_worker", level=logging.DEBUG, returncode=proc.returncode)
+
+        if proc.returncode != 0:
+            code, message = _parse_worker_error(stderr)
             logger.error("OCR worker failed (%s): %s", code or "unknown", message)
-            raise OcrUnavailableError(message or f"OCR engine exited with code {result.returncode}")
+            raise OcrUnavailableError(message or f"OCR engine exited with code {proc.returncode}")
 
         try:
-            data = json.loads(result.stdout)
+            data = json.loads(stdout)
         except json.JSONDecodeError as jde:
-            logger.error("Failed to parse OCR worker output (%d bytes)", len(result.stdout or ""))
+            logger.error("Failed to parse OCR worker output (%d bytes)", len(stdout or ""))
             raise OcrUnavailableError(f"Invalid output from OCR engine: {str(jde)}")
 
         if debug_path and ts is not None:

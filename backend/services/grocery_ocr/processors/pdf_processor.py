@@ -6,11 +6,13 @@ Preserves page ordering and extracts word-level bounding boxes for digital docum
 
 from abc import ABC, abstractmethod
 import io
+import os
 import re
 import zlib
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from core.memory_diagnostics import log_memory_stage, release_memory
 from services.grocery_ocr.config import GroceryOCRConfig, default_config
 from services.grocery_ocr.exceptions import PDFProcessingError
 from services.grocery_ocr.logger import get_logger
@@ -125,24 +127,51 @@ class BasePDFProcessor(IPDFProcessor):
     def rasterize_pages(self, content: bytes, dpi: int = 300) -> List[bytes]:
         """
         Rasterizes PDF pages to high-resolution PNG bytes using pypdfium2 with pdfplumber fallback.
-        Preserves strict page sequence (1, 2, ... N).
+        Preserves strict page sequence (1, 2, ... N) while closing native bitmaps immediately per page.
         """
         pages_bytes: List[bytes] = []
+        try:
+            max_pages = max(1, int(os.environ.get("OCR_MAX_PDF_PAGES", "20")))
+        except (TypeError, ValueError):
+            max_pages = 20
 
         # Primary engine: pypdfium2 (fast native rasterization)
         try:
             import pypdfium2 as pdfium
             doc = pdfium.PdfDocument(content)
-            scale = dpi / 72.0
-            for page in doc:
-                bmp = page.render(scale=scale)
-                pil_img = bmp.to_pil()
-                buf = io.BytesIO()
-                pil_img.save(buf, format="PNG")
-                pages_bytes.append(buf.getvalue())
-            if pages_bytes:
-                logger.debug("pypdfium2 rasterized %d pages at %d DPI", len(pages_bytes), dpi)
-                return pages_bytes
+            try:
+                page_count = len(doc)
+                if page_count > max_pages:
+                    raise PDFProcessingError(
+                        f"PDF has {page_count} pages, exceeding the maximum limit of {max_pages} pages."
+                    )
+                scale = dpi / 72.0
+                for idx in range(page_count):
+                    page = doc[idx]
+                    bmp = None
+                    pil_img = None
+                    buf = io.BytesIO()
+                    try:
+                        bmp = page.render(scale=scale)
+                        pil_img = bmp.to_pil()
+                        pil_img.save(buf, format="PNG")
+                        pages_bytes.append(buf.getvalue())
+                    finally:
+                        buf.close()
+                        if pil_img is not None:
+                            pil_img.close()
+                        if bmp is not None:
+                            bmp.close()
+                        page.close()
+                if pages_bytes:
+                    logger.debug("pypdfium2 rasterized %d pages at %d DPI", len(pages_bytes), dpi)
+                    log_memory_stage(logger, "after_pdf_rasterize", pages=len(pages_bytes), dpi=dpi)
+                    return pages_bytes
+            finally:
+                doc.close()
+                release_memory(collect=True)
+        except PDFProcessingError:
+            raise
         except Exception as p_exc:
             logger.warning("pypdfium2 rasterization encountered error: %s; falling back to pdfplumber", p_exc)
 
@@ -150,13 +179,23 @@ class BasePDFProcessor(IPDFProcessor):
         try:
             import pdfplumber
             with pdfplumber.open(io.BytesIO(content)) as pdf:
+                if len(pdf.pages) > max_pages:
+                    raise PDFProcessingError(
+                        f"PDF has {len(pdf.pages)} pages, exceeding the maximum limit of {max_pages} pages."
+                    )
                 for page in pdf.pages:
                     img = page.to_image(resolution=dpi)
                     buf = io.BytesIO()
-                    img.save(buf, format="PNG")
-                    pages_bytes.append(buf.getvalue())
+                    try:
+                        img.save(buf, format="PNG")
+                        pages_bytes.append(buf.getvalue())
+                    finally:
+                        buf.close()
             if pages_bytes:
+                log_memory_stage(logger, "after_pdfplumber_rasterize", pages=len(pages_bytes), dpi=dpi)
                 return pages_bytes
+        except PDFProcessingError:
+            raise
         except Exception as pl_exc:
             logger.error("pdfplumber rasterization also failed: %s", pl_exc)
 

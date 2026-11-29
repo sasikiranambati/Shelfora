@@ -21,12 +21,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from api import deps
+from core.memory_diagnostics import heavy_ocr_slot, log_memory_stage, release_memory
 from db.models.user import User
 from services import invoice as invoice_service
 from services import shop as shop_service
 from services.document_prep.config import default_config
 from services.document_prep.loader import ImageInputError, load_image, sniff_image_type, validate_filename
-from services.document_prep.pdf_builder import build_pdf
+from services.document_prep.pdf_builder import build_pdf, build_pdf_from_loader
 from services.document_prep.pipeline import VARIANT_LABELS, PrepOptions, assess_capture, prepare_page
 from services.document_prep.session_store import SessionLimitError, SessionNotFound, SessionStore
 from services.grocery_ocr.exceptions import GroceryOCRError
@@ -36,7 +37,6 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 store = SessionStore(default_config)
-_jobs = threading.BoundedSemaphore(max(1, default_config.max_concurrent_jobs))
 JOB_WAIT_SECONDS = 90
 API_PREFIX = "/api/v1/document-prep"
 
@@ -77,14 +77,12 @@ def _not_found(exc: Exception) -> HTTPException:
 
 
 def _run_job(fn, *args, **kwargs):
-    """CPU-heavy work with a cap on concurrent jobs, so scans never starve other requests."""
-    if not _jobs.acquire(timeout=JOB_WAIT_SECONDS):
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            detail="The scanner is busy with other photos. Please try again in a moment.")
-    try:
+    """CPU/memory-heavy work with a process-wide cap on concurrent jobs, so scans never starve or OOM."""
+    with heavy_ocr_slot(
+        wait_seconds=JOB_WAIT_SECONDS,
+        busy_detail="The scanner is busy with other photos. Please try again in a moment.",
+    ):
         return fn(*args, **kwargs)
-    finally:
-        _jobs.release()
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -153,31 +151,35 @@ def session_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _session_images(user: User, session_id: str, source: str, db: Optional[Session] = None):
-    manifest = store.get_session(user.id, session_id, db=db)
-    if not manifest["pages"]:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add at least one page first.")
-    images = []
-    for page in manifest["pages"]:
-        if source == "original":
-            data, entry = store.original_bytes(user.id, session_id, page["page_id"], db=db)
-            images.append(cv2.cvtColor(load_image(data, entry.get("filename")).rgb, cv2.COLOR_RGB2BGR))
-        else:
-            images.append(store.variant_image(user.id, session_id, page["page_id"], page["selected_variant"], db=db))
-    return manifest, images
-
-
-def _build_pdf_from_images(images):
-    try:
-        return build_pdf(images, dpi=default_config.pdf_dpi, title="Invoice scan",
-                         max_bytes=default_config.max_pdf_bytes)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+def _load_session_page_image(user: User, session_id: str, page: Dict[str, Any], source: str, db: Optional[Session] = None):
+    if source == "original":
+        data, entry = store.original_bytes(user.id, session_id, page["page_id"], db=db)
+        loaded = load_image(data, entry.get("filename"))
+        del data
+        bgr = cv2.cvtColor(loaded.rgb, cv2.COLOR_RGB2BGR)
+        del loaded
+        return bgr
+    return store.variant_image(user.id, session_id, page["page_id"], page["selected_variant"], db=db)
 
 
 def _build_session_pdf(user: User, session_id: str, source: str, db: Optional[Session] = None):
-    manifest, images = _session_images(user, session_id, source, db=db)
-    return manifest, _build_pdf_from_images(images)
+    manifest = store.get_session(user.id, session_id, db=db)
+    pages = manifest["pages"]
+    if not pages:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add at least one page first.")
+    try:
+        pdf = build_pdf_from_loader(
+            len(pages),
+            lambda idx: _load_session_page_image(user, session_id, pages[idx], source, db=db),
+            dpi=default_config.pdf_dpi,
+            title="Invoice scan",
+            max_bytes=default_config.max_pdf_bytes,
+        )
+        return manifest, pdf
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    finally:
+        release_memory(collect=True)
 
 
 # ---------------------------------------------------------------------------------------
@@ -286,6 +288,7 @@ async def add_page(
                             detail="This file is not a supported photo. Please use JPG, PNG, HEIC, WEBP, BMP or TIFF.")
     opts = PrepOptions(auto_orientation=auto_orientation, perspective=perspective, enhance=enhance)
 
+    prepared = None
     try:
         prepared = await run_in_threadpool(_run_job, prepare_page, data, display_name, opts)
         entry = store.save_page(
@@ -312,6 +315,12 @@ async def add_page(
         logger.exception("Page preparation failed")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail=f"The photo could not be processed ({type(exc).__name__}). Please retake it.")
+    finally:
+        if prepared is not None:
+            prepared.variants.clear()
+            prepared = None
+        del data
+        release_memory(collect=True)
     manifest = store.get_session(current_user.id, session_id, db=db)
     index = next(i for i, p in enumerate(manifest["pages"]) if p["page_id"] == entry["page_id"])
     return page_summary(session_id, entry, index)
@@ -334,6 +343,7 @@ async def reprocess_page(
     opts = PrepOptions(auto_orientation=options.auto_orientation, perspective=options.perspective,
                        deskew=options.deskew, enhance=options.enhance)
 
+    prepared = None
     try:
         prepared = await run_in_threadpool(_run_job, prepare_page, data, entry.get("filename"), opts)
         new_entry = store.save_page(
@@ -352,6 +362,12 @@ async def reprocess_page(
         raise HTTPException(status_code=422, detail=str(exc))
     except SessionNotFound as exc:
         raise _not_found(exc)
+    finally:
+        if prepared is not None:
+            prepared.variants.clear()
+            prepared = None
+        del data
+        release_memory(collect=True)
     manifest = store.get_session(current_user.id, session_id, db=db)
     index = next(i for i, p in enumerate(manifest["pages"]) if p["page_id"] == page_id)
     return page_summary(session_id, new_entry, index)
@@ -422,7 +438,10 @@ def page_image(
         if size == "full":
             img = store.variant_image(current_user.id, session_id, page_id, variant, db=db)
             ok, enc = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-            return Response(enc.tobytes(), media_type="image/png", headers={"Cache-Control": "private, no-store"})
+            del img
+            payload = enc.tobytes()
+            del enc
+            return Response(payload, media_type="image/png", headers={"Cache-Control": "private, no-store"})
         data = store.preview_jpeg(current_user.id, session_id, page_id, variant, size, db=db)
     except SessionNotFound as exc:
         raise _not_found(exc)
@@ -464,8 +483,7 @@ async def session_pdf(
 ) -> Response:
     """Build the PDF of the selected page versions, in page order."""
     try:
-        _, images = _session_images(current_user, session_id, request.source, db=db)
-        result = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
+        _, result = await run_in_threadpool(_run_job, _build_session_pdf, current_user, session_id, request.source, db)
     except SessionNotFound as exc:
         raise _not_found(exc)
     return Response(result.data, media_type="application/pdf", headers={
@@ -500,27 +518,52 @@ async def extract_from_session(
     if not pages:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add at least one page first.")
 
-    try:
-        if request.source == "original" and len(pages) == 1:
-            # Exactly what the scanner sent before this layer existed: the photo itself
-            data, entry = store.original_bytes(current_user.id, session_id, pages[0]["page_id"], db=db)
-            ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/bmp": ".bmp",
-                   "image/tiff": ".tiff"}.get(entry.get("mime"))
-            if ext:
-                document, doc_name, pdf = data, f"invoice-photo{ext}", None
+    def _run_session_extract():
+        pdf = None
+        document = None
+        try:
+            log_memory_stage(logger, "session_extract_start", pages=len(pages))
+            if request.source == "original" and len(pages) == 1:
+                data, entry = store.original_bytes(current_user.id, session_id, pages[0]["page_id"], db=db)
+                ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/bmp": ".bmp",
+                       "image/tiff": ".tiff"}.get(entry.get("mime"))
+                if ext:
+                    document, doc_name = data, f"invoice-photo{ext}"
+                else:
+                    _, pdf = _build_session_pdf(current_user, session_id, "original", db=db)
+                    document, doc_name = pdf.data, "invoice-scan.pdf"
             else:
-                # Formats the existing OCR upload does not accept (HEIC) go as a PDF of the decoded original pixels
-                _, images = _session_images(current_user, session_id, "original", db=db)
-                pdf = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
+                _, pdf = _build_session_pdf(current_user, session_id, request.source, db=db)
                 document, doc_name = pdf.data, "invoice-scan.pdf"
-        else:
-            _, images = _session_images(current_user, session_id, request.source, db=db)
-            pdf = await run_in_threadpool(_run_job, _build_pdf_from_images, images)
-            document, doc_name = pdf.data, "invoice-scan.pdf"
 
-        extraction = await run_in_threadpool(
-            invoice_service.extract_invoice_from_bytes,
-            file_bytes=document, filename=doc_name, db=db, shop_id=shop.id)
+            pdf_pages_meta = [vars(pi) for pi in pdf.pages] if pdf is not None else None
+            log_memory_stage(logger, "session_extract_before_ocr", doc_bytes=len(document))
+            extraction = invoice_service.extract_invoice_from_bytes(
+                file_bytes=document, filename=doc_name, db=db, shop_id=shop.id)
+
+            archive_id = None
+            try:
+                if pdf is not None:
+                    pdf_bytes = pdf.data
+                else:
+                    _, orig_pdf = _build_session_pdf(current_user, session_id, "original", db=db)
+                    pdf_bytes = orig_pdf.data
+                    del orig_pdf
+                archive_id = store.archive(current_user.id, session_id, getattr(extraction, "id", "invoice"), pdf_bytes,
+                                           extra={"source": request.source}, db=db)
+                del pdf_bytes
+            except Exception:  # archiving must never lose the extraction result
+                logger.exception("Archiving prepared invoice failed")
+
+            return extraction, doc_name, pdf_pages_meta, archive_id
+        finally:
+            pdf = None
+            document = None
+            release_memory(collect=True)
+            log_memory_stage(logger, "session_extract_done", pages=len(pages))
+
+    try:
+        extraction, doc_name, pdf_pages_meta, archive_id = await run_in_threadpool(_run_job, _run_session_extract)
     except SessionNotFound as exc:
         raise _not_found(exc)
     except OcrUnavailableError as exc:
@@ -534,18 +577,6 @@ async def extract_from_session(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail=f"Failed to extract invoice: {type(exc).__name__}")
 
-    archive_id = None
-    try:
-        if pdf is not None:
-            pdf_bytes = pdf.data
-        else:
-            _, orig_images = _session_images(current_user, session_id, "original", db=db)
-            pdf_bytes = await run_in_threadpool(_run_job, lambda: _build_pdf_from_images(orig_images).data)
-        archive_id = store.archive(current_user.id, session_id, getattr(extraction, "id", "invoice"), pdf_bytes,
-                                   extra={"source": request.source}, db=db)
-    except Exception:  # archiving must never lose the extraction result
-        logger.exception("Archiving prepared invoice failed")
-
     return {
         "extraction": extraction,
         "preparation": {
@@ -558,7 +589,7 @@ async def extract_from_session(
                        "quality_before": (p.get("metadata") or {}).get("quality_before", {}).get("grade"),
                        "quality_after": (p.get("metadata") or {}).get("quality_after", {}).get("grade")}
                       for p in pages],
-            "pdf_pages": [vars(pi) for pi in pdf.pages] if pdf is not None else None,
+            "pdf_pages": pdf_pages_meta,
             "archived": archive_id is not None,
         },
     }

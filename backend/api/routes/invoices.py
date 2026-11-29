@@ -12,6 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from api import deps
 from core.config import settings
+from core.memory_diagnostics import heavy_ocr_slot, release_memory
 from db.models.user import User
 from db.models.shop import Shop
 from db.models.shop_member import ShopMember, ShopRole
@@ -74,14 +75,23 @@ async def extract_invoice(
     """
     user_shop, _ = auth_context
     content = await _read_bounded_upload(file, settings.MAX_INVOICE_UPLOAD_BYTES)
+
+    def _run_extract():
+        try:
+            with heavy_ocr_slot(busy_detail="Another invoice scan is currently in progress. Please try again in a moment."):
+                return invoice_service.extract_invoice_from_bytes(
+                    file_bytes=content,
+                    filename=file.filename or "invoice.pdf",
+                    db=db,
+                    shop_id=user_shop.id,
+                )
+        finally:
+            release_memory(collect=True)
+
     try:
-        return await run_in_threadpool(
-            invoice_service.extract_invoice_from_bytes,
-            file_bytes=content,
-            filename=file.filename or "invoice.pdf",
-            db=db,
-            shop_id=user_shop.id
-        )
+        return await run_in_threadpool(_run_extract)
+    except HTTPException:
+        raise
     except OcrUnavailableError as oe:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
